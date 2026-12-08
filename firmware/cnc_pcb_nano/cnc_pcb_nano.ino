@@ -1,35 +1,32 @@
 /*
- * CNC PCB Studio - Arduino Nano Custom Pen Plotter Firmware (v1.2)
+ * CNC PCB Studio - Arduino Nano Custom Pen Plotter Firmware (v1.3)
  * Hardware: Arduino Nano + 2x Stepper Motors (X, Y) + 1x Servo (Z Pen UP/DOWN)
  *
- * IMPORTANT HARDWARE COMPATIBILITY NOTICE:
- * - If using ULN2003 driver boards: use 28BYJ-48 5V unipolar stepper motors (MODE_ULN2003).
- * - Do NOT connect NEMA 17 bipolar motors to ULN2003 boards! Use A4988/TMC2209 (MODE_STEP_DIR).
- * - For 28BYJ-48 + ULN2003, smooth ramping and >=1800 us step delay prevent stalling/tight binding.
+ * HOW TO UPLOAD ("DUMP") TO ARDUINO NANO IN ARDUINO IDE:
+ * 1. Click "Disconnect" in the CNC PCB Studio web app first (COM port must be free).
+ * 2. Open this file in Arduino IDE.
+ * 3. Tools -> Board -> Arduino AVR Boards -> Arduino Nano
+ * 4. Tools -> Processor -> ATmega328P (Old Bootloader)  [Try "ATmega328P" if upload fails]
+ * 5. Tools -> Port -> Select your Nano COM port -> Click Upload.
  *
- * Optional Load / Stall Sense & Auto-Return Wiring:
- * - Current Shunt / ACS712 / Sense resistor -> A0 (X motor), A1 (Y motor)
- * - Mechanical Limit / String Tension Switch -> D11 (X), D12 (Y) wired to GND (INPUT_PULLUP)
+ * IMPORTANT HARDWARE NOTICE:
+ * - ULN2003 driver boards: use 28BYJ-48 5V unipolar stepper motors (MODE_ULN2003).
+ * - NEMA 17 bipolar motors: use A4988 / TMC2209 drivers (MODE_STEP_DIR).
  *
- * Custom Serial Protocol (115200 baud, newline-terminated):
- *   PING                        -> OK PONG CNC_NANO_V1
- *   STATUS                      -> POS X0.00 Y0.00 Z90 STATE IDLE
- *   HOME                        -> OK HOMED
- *   ORIGIN                      -> OK ORIGIN_SET
- *   PEN UP / PEN DOWN           -> OK PEN_UP / OK PEN_DOWN
- *   PEN ANGLE <deg>             -> OK PEN_ANGLE <deg>
- *   SET_UP <deg> / SET_DOWN <d> -> OK PEN_UP_SET / OK PEN_DOWN_SET
- *   SET_STEPS <steps_per_mm>    -> OK STEPS_SET <val>
- *   SET_DELAY <min_us>          -> OK DELAY_SET <us>
- *   IDLE_RELEASE <0|1>          -> OK RELEASE_SET <0|1>
- *   LOAD_SENSE <0|1>            -> OK LOAD_SENSE <0|1>
- *   LOAD_THRESH <adc_delta>     -> OK LOAD_THRESH <val>
- *   LIMIT_SW <0|1>              -> OK LIMIT_SW <0|1>
- *   CAL_LOAD                    -> OK LOAD_CAL X<b0> Y<b1>
- *   LIMITS X<mm> Y<mm>          -> OK LIMITS_SET
- *   MOVE X<mm> Y<mm> F<mm/min>  -> OK MOVED (or WARN LOAD_RETURN X.. Y..)
- *   JOG DX<mm> DY<mm> F<mm/min> -> OK MOVED (or WARN LOAD_RETURN X.. Y..)
- *   STOP / RESET                -> OK ESTOP / OK RESET
+ * Serial Protocol (115200 baud, newline-terminated):
+ *   PING                          -> OK PONG CNC_NANO_V1
+ *   STATUS                        -> POS X.. Y.. SX.. SY.. Z.. STATE IDLE
+ *   ORIGIN                        -> OK ORIGIN_SET
+ *   SET_STEP_POS X<s> Y<s>        -> OK STEP_POS_SET
+ *   STEPMOVE X<s> Y<s> D<us>      -> OK MOVED
+ *   STEPJOG DX<s> DY<s> D<us>     -> OK MOVED
+ *   MOVE X<mm> Y<mm> F<mm/min>    -> OK MOVED
+ *   JOG DX<mm> DY<mm> F<mm/min>   -> OK MOVED
+ *   PEN UP / PEN DOWN / PEN ANGLE -> OK PEN_UP / OK PEN_DOWN / OK PEN_ANGLE
+ *   SET_UP <deg> / SET_DOWN <deg> -> OK PEN_UP_SET / OK PEN_DOWN_SET
+ *   SET_STEPS <val> / SET_DELAY   -> OK STEPS_SET / OK DELAY_SET
+ *   IDLE_RELEASE <0|1>            -> OK RELEASE_SET
+ *   STOP / RESET                  -> OK ESTOP / OK RESET
  */
 
 #include <Servo.h>
@@ -64,20 +61,22 @@ const int Y_LOAD_PIN = A1;
 Servo penServo;
 
 int penUpAngle = 90;
-int penDownAngle = 30;
+int penDownAngle = 40;
 int currentServoAngle = 90;
 
 float curX = 0.0;
 float curY = 0.0;
 long stepPosX = 0;
 long stepPosY = 0;
+long returnStepX = 0;
+long returnStepY = 0;
 
 float maxXMm = 400.0;
 float maxYMm = 400.0;
 volatile bool eStopActive = false;
 bool autoReleaseIdle = true;
 
-// Load & Limit sensing (disabled by default to avoid false triggers on unwired floating pins)
+// Load & Limit sensing (disabled by default to avoid false triggers on unwired pins)
 bool loadSenseEnabled = false;
 bool limitSwitchEnabled = false;
 int baselineLoadX = 0;
@@ -160,19 +159,18 @@ bool isLoadOrLimitTriggered() {
   return false;
 }
 
-void returnBackToOriginAfterLoad() {
+void returnBackAfterLoad() {
   penServo.write(penUpAngle);
   currentServoAngle = penUpAngle;
   delay(120);
 
-  // Move safely back to (0,0) ignoring load check on the return trip
-  long dx = abs(0 - stepPosX);
-  long dy = abs(0 - stepPosY);
-  int sx = (stepPosX < 0) ? 1 : -1;
-  int sy = (stepPosY < 0) ? 1 : -1;
+  long dx = abs(returnStepX - stepPosX);
+  long dy = abs(returnStepY - stepPosY);
+  int sx = (stepPosX < returnStepX) ? 1 : -1;
+  int sy = (stepPosY < returnStepY) ? 1 : -1;
   long err = dx - dy;
 
-  while (stepPosX != 0 || stepPosY != 0) {
+  while (stepPosX != returnStepX || stepPosY != returnStepY) {
     long e2 = 2 * err;
     if (e2 > -dy) {
       err -= dy;
@@ -187,24 +185,24 @@ void returnBackToOriginAfterLoad() {
     delayMicroseconds(minStepDelayUs + 400);
   }
 
-  curX = 0.0;
-  curY = 0.0;
+  curX = stepPosX / stepsPerMm;
+  curY = stepPosY / stepsPerMm;
   if (autoReleaseIdle) releaseMotors();
-  Serial.println("WARN LOAD_RETURN X0.00 Y0.00");
+  Serial.print("WARN LOAD_RETURN X");
+  Serial.print(curX, 2);
+  Serial.print(" Y");
+  Serial.print(curY, 2);
+  Serial.print(" SX");
+  Serial.print(stepPosX);
+  Serial.print(" SY");
+  Serial.println(stepPosY);
 }
 
-void moveLinear(float targetX, float targetY, float feedMmMin, bool allowNegative = false) {
+void moveSteps(long targetStepsX, long targetStepsY, unsigned long requestedDelayUs) {
   if (eStopActive) {
     Serial.println("ERR ESTOP_ACTIVE");
     return;
   }
-  float minLimit = allowNegative ? -maxXMm : 0.0;
-  float minLimitY = allowNegative ? -maxYMm : 0.0;
-  targetX = constrain(targetX, minLimit, maxXMm);
-  targetY = constrain(targetY, minLimitY, maxYMm);
-
-  long targetStepsX = lround(targetX * stepsPerMm);
-  long targetStepsY = lround(targetY * stepsPerMm);
 
   long dx = abs(targetStepsX - stepPosX);
   long dy = abs(targetStepsY - stepPosY);
@@ -212,14 +210,8 @@ void moveLinear(float targetX, float targetY, float feedMmMin, bool allowNegativ
   int sy = (stepPosY < targetStepsY) ? 1 : -1;
   long err = dx - dy;
 
-  float distMm = hypot(targetX - curX, targetY - curY);
   long totalTicks = max(dx, dy);
-  unsigned long targetDelayUs = minStepDelayUs;
-  if (totalTicks > 0 && distMm > 0.001 && feedMmMin > 1.0) {
-    float durationUs = (distMm / (feedMmMin / 60.0)) * 1000000.0;
-    targetDelayUs = max(minStepDelayUs, (unsigned long)(durationUs / totalTicks));
-  }
-
+  unsigned long targetDelayUs = max(minStepDelayUs, requestedDelayUs);
   long tick = 0;
   long rampTicks = min(totalTicks / 3, 180L);
 
@@ -236,9 +228,8 @@ void moveLinear(float targetX, float targetY, float feedMmMin, bool allowNegativ
       }
     }
 
-    // Check motor load / tension limit every 8 steps
     if ((tick & 7) == 0 && isLoadOrLimitTriggered()) {
-      returnBackToOriginAfterLoad();
+      returnBackAfterLoad();
       return;
     }
 
@@ -254,7 +245,6 @@ void moveLinear(float targetX, float targetY, float feedMmMin, bool allowNegativ
       stepAxis(1, sy);
     }
 
-    // Smooth trapezoidal acceleration/deceleration ramp to prevent stalling & tight binding
     unsigned long curDelay = targetDelayUs;
     if (rampTicks > 0 && RAMP_START_DELAY_US > targetDelayUs) {
       if (tick < rampTicks) {
@@ -275,6 +265,25 @@ void moveLinear(float targetX, float targetY, float feedMmMin, bool allowNegativ
   Serial.println("OK MOVED");
 }
 
+void moveLinear(float targetX, float targetY, float feedMmMin, bool allowNegative = false) {
+  float minLimit = allowNegative ? -maxXMm : 0.0;
+  float minLimitY = allowNegative ? -maxYMm : 0.0;
+  targetX = constrain(targetX, minLimit, maxXMm);
+  targetY = constrain(targetY, minLimitY, maxYMm);
+
+  long targetStepsX = lround(targetX * stepsPerMm);
+  long targetStepsY = lround(targetY * stepsPerMm);
+  long totalTicks = max(abs(targetStepsX - stepPosX), abs(targetStepsY - stepPosY));
+  float distMm = hypot(targetX - curX, targetY - curY);
+
+  unsigned long delayUs = minStepDelayUs;
+  if (totalTicks > 0 && distMm > 0.001 && feedMmMin > 1.0) {
+    float durationUs = (distMm / (feedMmMin / 60.0)) * 1000000.0;
+    delayUs = max(minStepDelayUs, (unsigned long)(durationUs / totalTicks));
+  }
+  moveSteps(targetStepsX, targetStepsY, delayUs);
+}
+
 float parseParam(const String& cmd, const String& key, float fallback) {
   int idx = cmd.indexOf(key);
   if (idx < 0) return fallback;
@@ -282,6 +291,15 @@ float parseParam(const String& cmd, const String& key, float fallback) {
   int end = cmd.indexOf(' ', start);
   String sub = (end < 0) ? cmd.substring(start) : cmd.substring(start, end);
   return sub.toFloat();
+}
+
+long parseLongParam(const String& cmd, const String& key, long fallback) {
+  int idx = cmd.indexOf(key);
+  if (idx < 0) return fallback;
+  int start = idx + key.length();
+  int end = cmd.indexOf(' ', start);
+  String sub = (end < 0) ? cmd.substring(start) : cmd.substring(start, end);
+  return sub.toInt();
 }
 
 void handleCommand(String cmd) {
@@ -307,6 +325,10 @@ void handleCommand(String cmd) {
     Serial.print(curX, 2);
     Serial.print(" Y");
     Serial.print(curY, 2);
+    Serial.print(" SX");
+    Serial.print(stepPosX);
+    Serial.print(" SY");
+    Serial.print(stepPosY);
     Serial.print(" Z");
     Serial.print(currentServoAngle);
     Serial.print(" STATE ");
@@ -379,17 +401,40 @@ void handleCommand(String cmd) {
     curY = 0.0;
     stepPosX = 0;
     stepPosY = 0;
+    returnStepX = 0;
+    returnStepY = 0;
     Serial.println("OK ORIGIN_SET");
+  } else if (cmd.startsWith("SET_STEP_POS ")) {
+    stepPosX = parseLongParam(cmd, "X", stepPosX);
+    stepPosY = parseLongParam(cmd, "Y", stepPosY);
+    returnStepX = stepPosX;
+    returnStepY = stepPosY;
+    curX = stepPosX / stepsPerMm;
+    curY = stepPosY / stepsPerMm;
+    Serial.print("OK STEP_POS_SET SX");
+    Serial.print(stepPosX);
+    Serial.print(" SY");
+    Serial.println(stepPosY);
+  } else if (cmd.startsWith("STEPMOVE ")) {
+    long tx = parseLongParam(cmd, "X", stepPosX);
+    long ty = parseLongParam(cmd, "Y", stepPosY);
+    long d  = parseLongParam(cmd, "D", (long)minStepDelayUs);
+    moveSteps(tx, ty, (unsigned long)max(400L, d));
+  } else if (cmd.startsWith("STEPJOG ")) {
+    long dx = parseLongParam(cmd, "DX", 0);
+    long dy = parseLongParam(cmd, "DY", 0);
+    long d  = parseLongParam(cmd, "D", (long)minStepDelayUs);
+    moveSteps(stepPosX + dx, stepPosY + dy, (unsigned long)max(400L, d));
   } else if (cmd == "HOME") {
     penServo.write(penUpAngle);
     currentServoAngle = penUpAngle;
-    moveLinear(0.0, 0.0, 600.0, false);
+    moveSteps(returnStepX, returnStepY, minStepDelayUs);
     Serial.println("OK HOMED");
   } else if (cmd.startsWith("MOVE ")) {
     float tx = parseParam(cmd, "X", curX);
     float ty = parseParam(cmd, "Y", curY);
     float f  = parseParam(cmd, "F", 500.0);
-    moveLinear(tx, ty, f, false);
+    moveLinear(tx, ty, f, true);
   } else if (cmd.startsWith("JOG ")) {
     float dx = parseParam(cmd, "DX", 0.0);
     float dy = parseParam(cmd, "DY", 0.0);

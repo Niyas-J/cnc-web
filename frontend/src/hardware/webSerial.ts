@@ -105,6 +105,15 @@ export class WebSerialClient {
     this.pendingResolvers = [];
     this.decoder = new TextDecoder();
 
+    // Assert DTR/RTS so CH340/FTDI Arduino Nano clones communicate cleanly
+    try {
+      if (this.port.setSignals) {
+        await this.port.setSignals({ dataTerminalReady: true, requestToSend: true });
+      }
+    } catch {
+      // Ignore if driver doesn't support explicit signal control
+    }
+
     this.writer = this.port.writable.getWriter();
     this.reader = this.port.readable.getReader();
 

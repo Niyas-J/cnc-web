@@ -63,6 +63,17 @@ export const MachineControlSection: React.FC = () => {
   const [startSet, setStartSet] = useState(false);
   const [endSet, setEndSet] = useState(false);
 
+  // Firmware status & dump helper
+  const [firmwareResponded, setFirmwareResponded] = useState(true);
+  const [showDumpGuide, setShowDumpGuide] = useState(false);
+
+  // Start -> End Bounds (supports mm OR raw motor steps including negative & inverted axes)
+  const [coordMode, setCoordMode] = useState<'mm' | 'steps'>('mm');
+  const [startBoundX, setStartBoundX] = useState('0');
+  const [startBoundY, setStartBoundY] = useState('0');
+  const [endBoundX, setEndBoundX] = useState('150');
+  const [endBoundY, setEndBoundY] = useState('150');
+
   // Motor torque & load-sense auto-return state
   const [stepsPerMm, setStepsPerMm] = useState('130');
   const [minStepDelayUs, setMinStepDelayUs] = useState(1800);
@@ -202,37 +213,57 @@ export const MachineControlSection: React.FC = () => {
         notify('error', 'Controller Disconnected', 'Job halted safely. Do not auto-resume without re-homing.');
       };
 
-      // Arduino Nano resets on serial open (DTR pulse); wait briefly for boot banner before PING
-      const bootMsg = await sharedSerialClient.waitForBootOrLine(1800);
+      // Arduino Nano resets on serial open (DTR pulse); wait briefly for boot banner
+      const bootMsg = await sharedSerialClient.waitForBootOrLine(1600);
       let resp = bootMsg || '';
-      const bootConfirmed = Boolean(
+      let pingOk = Boolean(
         bootMsg && (bootMsg.toUpperCase().includes('READY') || bootMsg.toUpperCase().includes('GRBL'))
       );
 
-      if (!bootConfirmed) {
+      if (!pingOk) {
         const pingCmd = profile?.controller === 'arduino_nano_custom' ? 'PING' : '?';
         addSerialLog('tx', pingCmd);
         try {
-          resp = await sharedSerialClient.sendCommand(pingCmd, true, 3000);
+          resp = await sharedSerialClient.sendCommand(pingCmd, true, 2500);
           addSerialLog('rx', resp);
+          pingOk = Boolean(resp && !resp.startsWith('ERR'));
         } catch {
-          // Retry once in case board finished bootloader right after first PING
-          addSerialLog('tx', pingCmd);
-          resp = await sharedSerialClient.sendCommand(pingCmd, true, 3000);
-          addSerialLog('rx', resp);
+          // Do NOT drop USB connection! Keep USB port open so user can inspect serial output or dump firmware.
+          pingOk = false;
         }
+      }
+
+      setFirmwareResponded(pingOk);
+      if (!pingOk) {
+        setShowDumpGuide(true);
+        addSerialLog(
+          'sys',
+          'USB port opened, but controller did not reply to PING. Keeping port open in Raw Serial mode — check baud rate or upload cnc_pcb_nano.ino.'
+        );
       }
 
       updateTelemetry({
         connected: true,
         connectionMode: 'web_serial',
         status: 'IDLE',
-        currentOperation: bootMsg ? `Connected (${bootMsg})` : 'Connected via Web Serial',
-        hardwareValidated: true,
+        currentOperation: pingOk
+          ? bootMsg
+            ? `Connected (${bootMsg})`
+            : 'Connected via Web Serial'
+          : 'USB Open (No PING reply — check baud or flash firmware)',
+        hardwareValidated: pingOk,
       });
-      notify('success', 'CNC Controller Connected', `Handshake: ${resp || 'OK'}`);
+
+      if (pingOk) {
+        notify('success', 'CNC Controller Connected', `Handshake: ${resp || 'OK'}`);
+      } else {
+        notify(
+          'warning',
+          'USB Connected (Firmware Not Detected)',
+          'Port is open! Check baud rate (115200 / 9600) or dump cnc_pcb_nano.ino to Arduino Nano.'
+        );
+      }
     } catch (err: any) {
-      // Ensure port is never left dangling open if handshake failed
       await sharedSerialClient.disconnect();
       updateTelemetry({
         connected: false,
@@ -386,8 +417,39 @@ export const MachineControlSection: React.FC = () => {
 
     setTracingBoundary(true);
     try {
-      // Ensure Pen UP before tracing boundary
       await handlePenToggle(false);
+      if (coordMode === 'steps' && profile.controller === 'arduino_nano_custom') {
+        const sx0 = parseInt(startBoundX, 10) || 0;
+        const sy0 = parseInt(startBoundY, 10) || 0;
+        const sx1 = parseInt(endBoundX, 10) || 0;
+        const sy1 = parseInt(endBoundY, 10) || 0;
+        const corners = [
+          [sx0, sy0],
+          [sx1, sy0],
+          [sx1, sy1],
+          [sx0, sy1],
+          [sx0, sy0],
+        ];
+        for (const [cx, cy] of corners) {
+          await sendRawCommand(`STEPMOVE X${cx} Y${cy} D${minStepDelayUs}`);
+          const sRatioX = (cx - sx0) / (sx1 - sx0 || 1);
+          const sRatioY = (cy - sy0) / (sy1 - sy0 || 1);
+          updateTelemetry({
+            x: Number((sRatioX * profile.work_area_x).toFixed(2)),
+            y: Number((sRatioY * profile.work_area_y).toFixed(2)),
+          });
+          if (telemetry.connectionMode === 'virtual_sim') {
+            await new Promise((r) => setTimeout(r, 250));
+          }
+        }
+        notify(
+          'success',
+          'Step Boundary Traced (Pen UP)',
+          `Moved around Start (${sx0}, ${sy0}) → End (${sx1}, ${sy1}) steps.`
+        );
+        return;
+      }
+
       const corners = [
         [x0, y0],
         [x1, y0],
@@ -544,7 +606,21 @@ export const MachineControlSection: React.FC = () => {
       }
 
       const cmds = translateGcodeLineForController(rawLines[i], profile, state);
-      for (const cmd of cmds) {
+      for (const rawCmd of cmds) {
+        let cmd = rawCmd;
+        if (coordMode === 'steps' && profile.controller === 'arduino_nano_custom' && rawCmd.startsWith('MOVE ')) {
+          const mx = state.curX;
+          const my = state.curY;
+          const sx0 = parseInt(startBoundX, 10) || 0;
+          const sy0 = parseInt(startBoundY, 10) || 0;
+          const sx1 = parseInt(endBoundX, 10) || 0;
+          const sy1 = parseInt(endBoundY, 10) || 0;
+          const spanMmX = Math.max(1, profile.work_area_x);
+          const spanMmY = Math.max(1, profile.work_area_y);
+          const targetStepX = Math.round(sx0 + (mx / spanMmX) * (sx1 - sx0));
+          const targetStepY = Math.round(sy0 + (my / spanMmY) * (sy1 - sy0));
+          cmd = `STEPMOVE X${targetStepX} Y${targetStepY} D${minStepDelayUs}`;
+        }
         addSerialLog('tx', cmd);
         if (telemetry.connectionMode === 'web_serial') {
           try {
@@ -695,8 +771,73 @@ export const MachineControlSection: React.FC = () => {
               <span>Disconnect</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setShowDumpGuide((s) => !s)}
+            className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 font-semibold text-slate-700 hover:bg-slate-100"
+          >
+            {showDumpGuide ? 'Hide Nano Upload Guide' : 'Arduino Nano Code / Upload'}
+          </button>
         </div>
       </div>
+
+      {/* Arduino Nano Firmware Upload ("Dump") Guide */}
+      {(showDumpGuide || (telemetry.connected && telemetry.connectionMode === 'web_serial' && !firmwareResponded)) && (
+        <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold text-sm">
+              Arduino Nano Firmware Setup (How to Dump / Upload Code Properly)
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <a
+                href="/api/firmware/nano"
+                download="cnc_pcb_nano.ino"
+                className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-700"
+              >
+                Download cnc_pcb_nano.ino
+              </a>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const txt = await (await fetch('/api/firmware/nano')).text();
+                    await navigator.clipboard.writeText(txt);
+                    notify('success', 'Firmware Copied', 'Paste directly into Arduino IDE and click Upload.');
+                  } catch {
+                    notify('error', 'Copy failed', 'Use Download cnc_pcb_nano.ino instead.');
+                  }
+                }}
+                className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 font-semibold text-amber-900 hover:bg-amber-100"
+              >
+                Copy .ino Code
+              </button>
+              {telemetry.connected && (
+                <button
+                  type="button"
+                  onClick={() => void sendRawCommand('PING')}
+                  className="rounded-lg border border-emerald-600 bg-white px-3 py-1.5 font-semibold text-emerald-700 hover:bg-emerald-50"
+                >
+                  Test PING
+                </button>
+              )}
+            </div>
+          </div>
+          <ol className="list-decimal pl-5 space-y-1 text-[11px] leading-relaxed">
+            <li>
+              <strong>Important:</strong> Click <strong>Disconnect</strong> above before uploading in Arduino IDE (Windows only allows one app on the COM port at a time).
+            </li>
+            <li>
+              Open <code>cnc_pcb_nano.ino</code> in Arduino IDE → <strong>Tools → Board → Arduino Nano</strong>.
+            </li>
+            <li>
+              Set <strong>Tools → Processor → ATmega328P (Old Bootloader)</strong> (most Nano clones use Old Bootloader; if upload fails, switch to <em>ATmega328P</em>).
+            </li>
+            <li>
+              Select your COM port, click <strong>Upload</strong>, wait for &ldquo;Done uploading&rdquo;, then come back here at <strong>115200 baud</strong> and click <strong>Connect USB Serial</strong>.
+            </li>
+          </ol>
+        </div>
+      )}
 
       {/* Hardware Validation Alert */}
       {(!hwCheck.compatible || hwCheck.warnings.length > 0) && (
@@ -1057,6 +1198,118 @@ export const MachineControlSection: React.FC = () => {
               <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
                 Range: (0,0) → ({profile?.work_area_x}, {profile?.work_area_y}) mm
               </span>
+            </div>
+
+            {/* Coordinate Mode: mm vs Step Bounds (supports inverted/negative axes like X:-50..21950, Y:19750..-450) */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-slate-800">Start &amp; End Coordinate System</span>
+                <div className="flex rounded-lg border border-slate-300 bg-white p-0.5 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setCoordMode('mm')}
+                    className={`rounded-md px-2 py-0.5 ${coordMode === 'mm' ? 'bg-emerald-600 text-white' : 'text-slate-600'}`}
+                  >
+                    Millimeters (mm)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCoordMode('steps')}
+                    className={`rounded-md px-2 py-0.5 ${coordMode === 'steps' ? 'bg-emerald-600 text-white' : 'text-slate-600'}`}
+                  >
+                    Motor Steps (Start/End)
+                  </button>
+                </div>
+              </div>
+
+              {coordMode === 'steps' && (
+                <div className="space-y-2 pt-1">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-600">START X (steps)</label>
+                      <input
+                        type="number"
+                        value={startBoundX}
+                        onChange={(e) => setStartBoundX(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-600">START Y (steps)</label>
+                      <input
+                        type="number"
+                        value={startBoundY}
+                        onChange={(e) => setStartBoundY(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-600">END X (steps)</label>
+                      <input
+                        type="number"
+                        value={endBoundX}
+                        onChange={(e) => setEndBoundX(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-600">END Y (steps)</label>
+                      <input
+                        type="number"
+                        value={endBoundY}
+                        onChange={(e) => setEndBoundY(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-mono text-slate-600">
+                      Span: ΔX = {(parseInt(endBoundX, 10) || 0) - (parseInt(startBoundX, 10) || 0)} · ΔY ={' '}
+                      {(parseInt(endBoundY, 10) || 0) - (parseInt(startBoundY, 10) || 0)} steps
+                      {(parseInt(endBoundY, 10) || 0) < (parseInt(startBoundY, 10) || 0) ? ' (Y Inverted)' : ''}
+                    </span>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStartBoundX('-50');
+                          setStartBoundY('19750');
+                          setEndBoundX('21950');
+                          setEndBoundY('-450');
+                          const spm = parseFloat(stepsPerMm) || 130;
+                          void handleSaveEndPoint(Math.round(22000 / spm), Math.round(20200 / spm));
+                          setStartSet(true);
+                          setEndSet(true);
+                        }}
+                        className="rounded-lg border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        Load (-50,19750)→(21950,-450)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const sx0 = parseInt(startBoundX, 10) || 0;
+                          const sy0 = parseInt(startBoundY, 10) || 0;
+                          const sx1 = parseInt(endBoundX, 10) || 0;
+                          const sy1 = parseInt(endBoundY, 10) || 0;
+                          const spm = parseFloat(stepsPerMm) || 130;
+                          const wMm = Math.max(10, Math.abs(sx1 - sx0) / spm);
+                          const hMm = Math.max(10, Math.abs(sy1 - sy0) / spm);
+                          if (telemetry.connected) {
+                            await sendRawCommand(`SET_STEP_POS X${sx0} Y${sy0}`);
+                          }
+                          await handleSaveEndPoint(wMm, hMm);
+                          setStartSet(true);
+                          setEndSet(true);
+                        }}
+                        className="rounded-lg bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700"
+                      >
+                        Sync Step Bounds to Nano
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
