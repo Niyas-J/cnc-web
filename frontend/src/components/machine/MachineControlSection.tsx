@@ -52,7 +52,7 @@ export const MachineControlSection: React.FC = () => {
   const [baudRate, setBaudRate] = useState(115200);
   const [connecting, setConnecting] = useState(false);
   const [jogStep, setJogStep] = useState(5);
-  const [jogSpeed, setJogSpeed] = useState(800);
+  const [jogSpeed, setJogSpeed] = useState(400);
   const [manualX, setManualX] = useState('0');
   const [manualY, setManualY] = useState('0');
   const [servoAngle, setServoAngle] = useState(90);
@@ -62,6 +62,14 @@ export const MachineControlSection: React.FC = () => {
   const [controlTab, setControlTab] = useState<'joystick' | 'dpad'>('joystick');
   const [startSet, setStartSet] = useState(false);
   const [endSet, setEndSet] = useState(false);
+
+  // Motor torque & load-sense auto-return state
+  const [stepsPerMm, setStepsPerMm] = useState('130');
+  const [minStepDelayUs, setMinStepDelayUs] = useState(1800);
+  const [autoReleaseIdle, setAutoReleaseIdle] = useState(true);
+  const [loadSenseEnabled, setLoadSenseEnabled] = useState(false);
+  const [limitSwitchEnabled, setLimitSwitchEnabled] = useState(false);
+  const [loadThreshold, setLoadThreshold] = useState(120);
 
   // Safety gate before automatic job execution
   const [safetyChecks, setSafetyChecks] = useState({
@@ -276,8 +284,22 @@ export const MachineControlSection: React.FC = () => {
     addSerialLog('tx', cmd);
     if (telemetry.connectionMode === 'web_serial') {
       try {
-        const resp = await sharedSerialClient.sendCommand(cmd, true, 8000);
+        const resp = await sharedSerialClient.sendCommand(cmd, true, 12000);
         addSerialLog('rx', resp);
+        if (resp.startsWith('WARN LOAD_RETURN')) {
+          updateTelemetry({
+            x: 0,
+            y: 0,
+            penDown: false,
+            status: 'IDLE',
+            currentOperation: 'Load/Limit detected — returned safely to (0,0)',
+          });
+          notify(
+            'warning',
+            'Motor Load / Limit Sensed',
+            'Pen lifted and motor automatically returned to (0,0) to prevent binding.'
+          );
+        }
       } catch (err: any) {
         addSerialLog('sys', `Serial error: ${err.message}`);
         notify('error', 'Command Failed', err.message);
@@ -528,6 +550,22 @@ export const MachineControlSection: React.FC = () => {
           try {
             const ack = await sharedSerialClient.sendCommand(cmd, true, 12000);
             addSerialLog('rx', ack);
+            if (ack.startsWith('WARN LOAD_RETURN')) {
+              jobAbortRef.current = true;
+              updateTelemetry({
+                x: 0,
+                y: 0,
+                penDown: false,
+                status: 'ALARM',
+                currentOperation: 'Load/Limit sensed — returned to (0,0)',
+              });
+              notify(
+                'warning',
+                'Job Paused: Motor Load Detected',
+                'High tension/load sensed. Pen lifted and motor returned to (0,0).'
+              );
+              return;
+            }
             if (ack.startsWith('ERR')) {
               jobAbortRef.current = true;
               updateTelemetry({ status: 'ALARM', currentOperation: `Controller Error: ${ack}` });
@@ -877,6 +915,132 @@ export const MachineControlSection: React.FC = () => {
               Move
             </button>
           </div>
+
+          {/* Motor Torque, Distance Calibration & Load Sense Auto-Return */}
+          {profile?.controller === 'arduino_nano_custom' && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5 text-xs">
+              <div className="font-bold text-slate-900">Motor Torque, Travel Scale &amp; Auto-Return</div>
+              <p className="text-[11px] text-slate-500 leading-snug">
+                If motor moves only a short distance or stalls tight, raise <strong>Step Delay</strong> (2000–2800 µs) or adjust <strong>Steps/mm</strong> for your spool/pulley.
+              </p>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">Steps / mm</label>
+                  <div className="flex gap-1">
+                    <input
+                      type="number"
+                      value={stepsPerMm}
+                      onChange={(e) => setStepsPerMm(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void sendRawCommand(`SET_STEPS ${parseFloat(stepsPerMm) || 130}`)}
+                      className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold hover:bg-slate-100"
+                    >
+                      Apply
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Torque Delay ({minStepDelayUs} µs)
+                  </label>
+                  <input
+                    type="range"
+                    min={1000}
+                    max={3500}
+                    step={100}
+                    value={minStepDelayUs}
+                    onChange={(e) => {
+                      const d = Number(e.target.value);
+                      setMinStepDelayUs(d);
+                      void sendRawCommand(`SET_DELAY ${d}`);
+                    }}
+                    className="w-full accent-emerald-600 mt-1"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={autoReleaseIdle}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setAutoReleaseIdle(next);
+                    void sendRawCommand(`IDLE_RELEASE ${next ? 1 : 0}`);
+                  }}
+                  className="accent-emerald-600"
+                />
+                <span>Release motor coils when idle (prevents tight shaft &amp; heat)</span>
+              </label>
+
+              <div className="border-t border-slate-200 pt-2 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-800">Load Sense &amp; Auto-Return (0,0)</span>
+                  <button
+                    type="button"
+                    onClick={() => void sendRawCommand('CAL_LOAD')}
+                    className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-semibold hover:bg-slate-100"
+                  >
+                    Calibrate Idle
+                  </button>
+                </div>
+                <p className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-1.5">
+                  Requires current shunt / ACS712 on <strong>A0/A1</strong> or tension switch on <strong>D11/D12</strong>. Keep OFF if pins are unwired.
+                </p>
+                <div className="flex flex-wrap gap-3 text-[11px]">
+                  <label className="flex items-center gap-1.5 font-medium text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={loadSenseEnabled}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setLoadSenseEnabled(next);
+                        void sendRawCommand(`LOAD_SENSE ${next ? 1 : 0}`);
+                      }}
+                      className="accent-emerald-600"
+                    />
+                    <span>Current Sense (A0/A1)</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 font-medium text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={limitSwitchEnabled}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setLimitSwitchEnabled(next);
+                        void sendRawCommand(`LIMIT_SW ${next ? 1 : 0}`);
+                      }}
+                      className="accent-emerald-600"
+                    />
+                    <span>Tension / Limit Switch (D11/D12)</span>
+                  </label>
+                </div>
+                {loadSenseEnabled && (
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <span className="text-slate-600">Trip Delta ({loadThreshold}):</span>
+                    <input
+                      type="range"
+                      min={20}
+                      max={400}
+                      step={10}
+                      value={loadThreshold}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setLoadThreshold(v);
+                        void sendRawCommand(`LOAD_THRESH ${v}`);
+                      }}
+                      className="flex-1 accent-emerald-600"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Visual CNC Bed + 0-to-End-Point Calibration + Job Execution */}
