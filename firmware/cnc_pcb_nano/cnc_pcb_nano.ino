@@ -55,8 +55,8 @@ float curY = 0.0;
 long stepPosX = 0;
 long stepPosY = 0;
 
-const float MAX_X_MM = 150.0;
-const float MAX_Y_MM = 150.0;
+float maxXMm = 400.0;
+float maxYMm = 400.0;
 volatile bool eStopActive = false;
 
 const int HALF_STEP_SEQ[8][4] = {
@@ -112,8 +112,8 @@ void moveLinear(float targetX, float targetY, float feedMmMin) {
     Serial.println("ERR ESTOP_ACTIVE");
     return;
   }
-  targetX = constrain(targetX, 0.0, MAX_X_MM);
-  targetY = constrain(targetY, 0.0, MAX_Y_MM);
+  targetX = constrain(targetX, 0.0, maxXMm);
+  targetY = constrain(targetY, 0.0, maxYMm);
 
   long targetStepsX = lround(targetX * STEPS_PER_MM);
   long targetStepsY = lround(targetY * STEPS_PER_MM);

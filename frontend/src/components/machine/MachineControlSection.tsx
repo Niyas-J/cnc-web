@@ -49,11 +49,15 @@ export const MachineControlSection: React.FC = () => {
   } = useStudioStore();
 
   const [baudRate, setBaudRate] = useState(115200);
+  const [connecting, setConnecting] = useState(false);
   const [jogStep, setJogStep] = useState(5);
   const [jogSpeed, setJogSpeed] = useState(800);
   const [manualX, setManualX] = useState('0');
   const [manualY, setManualY] = useState('0');
   const [servoAngle, setServoAngle] = useState(90);
+  const [endPointX, setEndPointX] = useState('150');
+  const [endPointY, setEndPointY] = useState('150');
+  const [tracingBoundary, setTracingBoundary] = useState(false);
 
   // Safety gate before automatic job execution
   const [safetyChecks, setSafetyChecks] = useState({
@@ -75,8 +79,10 @@ export const MachineControlSection: React.FC = () => {
     if (profile) {
       setBaudRate(profile.baud_rate);
       setServoAngle(profile.servo_pen_up_angle);
+      setEndPointX(String(profile.work_area_x));
+      setEndPointY(String(profile.work_area_y));
     }
-  }, [profile?.id]);
+  }, [profile?.id, profile?.work_area_x, profile?.work_area_y]);
 
   // Draw live CNC Machine Visual Bed
   useEffect(() => {
@@ -101,12 +107,28 @@ export const MachineControlSection: React.FC = () => {
     const toX = (mx: number) => ox + mx * scale;
     const toY = (my: number) => oy - my * scale;
 
-    // Work area
+    // Work area (0 -> End Point)
     ctx.fillStyle = '#FFFFFF';
-    ctx.strokeStyle = '#94A3B8';
+    ctx.strokeStyle = '#64748B';
     ctx.lineWidth = 1.5;
     ctx.fillRect(toX(0), toY(profile.work_area_y), profile.work_area_x * scale, profile.work_area_y * scale);
     ctx.strokeRect(toX(0), toY(profile.work_area_y), profile.work_area_x * scale, profile.work_area_y * scale);
+
+    // 0,0 Start marker & End Point marker
+    ctx.fillStyle = '#059669';
+    ctx.beginPath();
+    ctx.arc(toX(0), toY(0), 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = 'bold 10px monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText('0,0 (START)', toX(0) + 6, toY(0) - 5);
+
+    ctx.fillStyle = '#D97706';
+    ctx.beginPath();
+    ctx.arc(toX(profile.work_area_x), toY(profile.work_area_y), 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.textAlign = 'right';
+    ctx.fillText(`END (${profile.work_area_x}, ${profile.work_area_y})`, toX(profile.work_area_x) - 6, toY(profile.work_area_y) + 12);
 
     // PCB footprint box
     if (currentProject && currentProject.pcb_width > 0) {
@@ -114,11 +136,16 @@ export const MachineControlSection: React.FC = () => {
       const py0 = toolpathConfig.origin_y;
       const pw = currentProject.pcb_width;
       const ph = currentProject.pcb_height;
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.12)';
-      ctx.strokeStyle = '#10B981';
-      ctx.lineWidth = 1.2;
+      const fits = px0 >= 0 && py0 >= 0 && px0 + pw <= profile.work_area_x && py0 + ph <= profile.work_area_y;
+      ctx.fillStyle = fits ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.14)';
+      ctx.strokeStyle = fits ? '#10B981' : '#DC2626';
+      ctx.lineWidth = 1.4;
       ctx.fillRect(toX(px0), toY(py0 + ph), pw * scale, ph * scale);
       ctx.strokeRect(toX(px0), toY(py0 + ph), pw * scale, ph * scale);
+      ctx.fillStyle = fits ? '#047857' : '#B91C1C';
+      ctx.textAlign = 'left';
+      ctx.font = '10px monospace';
+      ctx.fillText(`PCB ${pw.toFixed(1)}×${ph.toFixed(1)}mm`, toX(px0) + 4, toY(py0 + ph) + 12);
     }
 
     // Gantry crosshair + Toolhead
@@ -143,10 +170,12 @@ export const MachineControlSection: React.FC = () => {
   }, [profile, telemetry.x, telemetry.y, telemetry.penDown, currentProject, toolpathConfig.origin_x, toolpathConfig.origin_y]);
 
   const handleConnectWebSerial = async () => {
+    if (connecting) return;
     if (!hwCheck.compatible) {
       notify('error', 'Hardware Incompatible', hwCheck.errors[0]);
       return;
     }
+    setConnecting(true);
     try {
       await sharedSerialClient.connect(baudRate);
       sharedSerialClient.onLine = (line) => addSerialLog('rx', line);
@@ -161,22 +190,40 @@ export const MachineControlSection: React.FC = () => {
         notify('error', 'Controller Disconnected', 'Job halted safely. Do not auto-resume without re-homing.');
       };
 
+      // Arduino Nano resets on serial open (DTR pulse); wait briefly for boot banner before PING
+      const bootMsg = await sharedSerialClient.waitForBootOrLine(1800);
       const pingCmd = profile?.controller === 'arduino_nano_custom' ? 'PING' : '?';
       addSerialLog('tx', pingCmd);
-      const resp = await sharedSerialClient.sendCommand(pingCmd, true, 4000);
+      let resp = '';
+      try {
+        resp = await sharedSerialClient.sendCommand(pingCmd, true, 3500);
+      } catch {
+        // Retry once in case board finished booting just after first PING
+        addSerialLog('tx', pingCmd);
+        resp = await sharedSerialClient.sendCommand(pingCmd, true, 3500);
+      }
       addSerialLog('rx', resp);
 
       updateTelemetry({
         connected: true,
         connectionMode: 'web_serial',
         status: 'IDLE',
-        currentOperation: 'Connected via Web Serial',
+        currentOperation: bootMsg ? `Connected (${bootMsg})` : 'Connected via Web Serial',
         hardwareValidated: true,
       });
       notify('success', 'CNC Controller Connected', `Handshake: ${resp}`);
     } catch (err: any) {
+      // Ensure port is never left dangling open if handshake failed
+      await sharedSerialClient.disconnect();
+      updateTelemetry({
+        connected: false,
+        connectionMode: 'disconnected',
+        status: 'DISCONNECTED',
+      });
       notify('error', 'Web Serial Connection Failed', err.message);
       addSerialLog('sys', `Connection error: ${err.message}`);
+    } finally {
+      setConnecting(false);
     }
   };
 
@@ -235,8 +282,9 @@ export const MachineControlSection: React.FC = () => {
       notify('error', 'E-STOP Active', 'Reset machine before jogging.');
       return;
     }
-    const nx = Math.max(0, Math.min(profile.work_area_x, telemetry.x + dx));
-    const ny = Math.max(0, Math.min(profile.work_area_y, telemetry.y + dy));
+    // Allow jogging beyond current End Point so user can physically discover End X/Y, but keep >= 0 unless fine tuning
+    const nx = Math.max(0, telemetry.x + dx);
+    const ny = Math.max(0, telemetry.y + dy);
     const nz = Math.max(-10, Math.min(profile.work_area_z, telemetry.z + dz));
     const cmd = buildJogCommand(dx, dy, dz, jogSpeed, profile);
     await sendRawCommand(cmd);
@@ -246,6 +294,89 @@ export const MachineControlSection: React.FC = () => {
       z: Number(nz.toFixed(2)),
       penDown: dz < 0 ? true : dz > 0 ? false : telemetry.penDown,
     });
+  };
+
+  const handleSaveEndPoint = async (ex: number, ey: number) => {
+    if (!profile) return;
+    if (isNaN(ex) || isNaN(ey) || ex <= 0 || ey <= 0) {
+      notify('warning', 'Invalid End Point', 'End X and End Y must be greater than 0 mm.');
+      return;
+    }
+    const updatedProfile = {
+      ...profile,
+      work_area_x: Number(ex.toFixed(1)),
+      work_area_y: Number(ey.toFixed(1)),
+    };
+    try {
+      await api.saveMachineProfile(updatedProfile);
+      const profiles = await api.listMachineProfiles();
+      useStudioStore.setState({ machineProfiles: profiles });
+      setEndPointX(String(updatedProfile.work_area_x));
+      setEndPointY(String(updatedProfile.work_area_y));
+      updateTelemetry({ calibrated: true });
+      notify(
+        'success',
+        '0 → End Point Saved',
+        `Working range calibrated: (0, 0) to (${updatedProfile.work_area_x}, ${updatedProfile.work_area_y}) mm.`
+      );
+    } catch (err: any) {
+      notify('error', 'Failed to save End Point', err.message);
+    }
+  };
+
+  const handleTraceBoundary = async (mode: 'bed' | 'pcb') => {
+    if (!profile) return;
+    if (!telemetry.connected) {
+      notify('warning', 'Connect Machine First', 'Connect USB Serial or Virtual Simulator to trace boundary.');
+      return;
+    }
+    if (tracingBoundary) return;
+
+    let x0 = 0;
+    let y0 = 0;
+    let x1 = profile.work_area_x;
+    let y1 = profile.work_area_y;
+    if (mode === 'pcb') {
+      if (!currentProject || currentProject.pcb_width <= 0) {
+        notify('warning', 'No PCB Loaded', 'Load a PCB first to trace its footprint.');
+        return;
+      }
+      x0 = toolpathConfig.origin_x;
+      y0 = toolpathConfig.origin_y;
+      x1 = x0 + currentProject.pcb_width;
+      y1 = y0 + currentProject.pcb_height;
+    }
+
+    setTracingBoundary(true);
+    try {
+      // Ensure Pen UP before tracing boundary
+      await handlePenToggle(false);
+      const corners = [
+        [x0, y0],
+        [x1, y0],
+        [x1, y1],
+        [x0, y1],
+        [x0, y0],
+      ];
+      for (const [cx, cy] of corners) {
+        const cmd =
+          profile.controller === 'arduino_nano_custom'
+            ? `MOVE X${cx.toFixed(2)} Y${cy.toFixed(2)} F${jogSpeed}`
+            : `G0 X${cx.toFixed(2)} Y${cy.toFixed(2)}`;
+        await sendRawCommand(cmd);
+        updateTelemetry({ x: Number(cx.toFixed(2)), y: Number(cy.toFixed(2)) });
+        if (telemetry.connectionMode === 'virtual_sim') {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      notify(
+        'success',
+        mode === 'bed' ? '0 → End Point Boundary Traced' : 'PCB Footprint Traced',
+        `Verified rectangle (${x0.toFixed(1)}, ${y0.toFixed(1)}) → (${x1.toFixed(1)}, ${y1.toFixed(1)}) mm with Pen UP.`
+      );
+    } finally {
+      setTracingBoundary(false);
+    }
   };
 
   const handlePenToggle = async (down: boolean) => {
@@ -449,10 +580,11 @@ export const MachineControlSection: React.FC = () => {
             <>
               <button
                 onClick={handleConnectWebSerial}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 font-semibold text-white hover:bg-emerald-700"
+                disabled={connecting}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
               >
                 <Wifi className="h-3.5 w-3.5" />
-                <span>Connect USB Serial</span>
+                <span>{connecting ? 'Connecting...' : 'Connect USB Serial'}</span>
               </button>
               <button
                 onClick={handleConnectVirtual}
@@ -666,12 +798,117 @@ export const MachineControlSection: React.FC = () => {
           </div>
         </div>
 
-        {/* Visual CNC Bed + Job Execution & Safety Gate */}
+        {/* Visual CNC Bed + 0-to-End-Point Calibration + Job Execution */}
         <div className="lg:col-span-7 flex flex-col gap-4">
+          {/* 0 to End Point Calibration Card */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-slate-900">0 → End Point Setup (Identify Machine Limits)</h3>
+                <p className="text-[11px] text-slate-500">
+                  1. Jog to bottom-left &amp; click <strong>Set 0,0</strong> · 2. Jog to far top-right &amp; click <strong>Capture End Point</strong> · 3. Trace box with Pen UP
+                </p>
+              </div>
+              <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
+                Range: (0,0) → ({profile?.work_area_x}, {profile?.work_area_y}) mm
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 space-y-1.5">
+                <div className="font-bold text-emerald-800">Start Point (0, 0)</div>
+                <div className="flex gap-1.5">
+                  <button
+                    onClick={handleSetOrigin}
+                    className="flex-1 rounded-lg bg-emerald-600 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                  >
+                    Set 0,0 Here
+                  </button>
+                  <button
+                    onClick={handleHome}
+                    className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    Go 0,0
+                  </button>
+                </div>
+              </div>
+
+              <div className="sm:col-span-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-amber-800">End Point (Max X, Max Y mm)</span>
+                  <span className="font-mono text-[10px] text-slate-500">
+                    Head: ({telemetry.x.toFixed(1)}, {telemetry.y.toFixed(1)})
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="number"
+                    value={endPointX}
+                    onChange={(e) => setEndPointX(e.target.value)}
+                    className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                    title="End X (mm)"
+                  />
+                  <span className="text-slate-400">×</span>
+                  <input
+                    type="number"
+                    value={endPointY}
+                    onChange={(e) => setEndPointY(e.target.value)}
+                    className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                    title="End Y (mm)"
+                  />
+                  <button
+                    onClick={() => handleSaveEndPoint(parseFloat(endPointX), parseFloat(endPointY))}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    Save
+                  </button>
+                  <button
+                    onClick={() => handleSaveEndPoint(telemetry.x, telemetry.y)}
+                    className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+                  >
+                    Use Current Pos
+                  </button>
+                  <button
+                    onClick={async () => {
+                      if (!profile) return;
+                      await handlePenToggle(false);
+                      const cmd =
+                        profile.controller === 'arduino_nano_custom'
+                          ? `MOVE X${profile.work_area_x.toFixed(2)} Y${profile.work_area_y.toFixed(2)} F${jogSpeed}`
+                          : `G0 X${profile.work_area_x.toFixed(2)} Y${profile.work_area_y.toFixed(2)}`;
+                      await sendRawCommand(cmd);
+                      updateTelemetry({ x: profile.work_area_x, y: profile.work_area_y });
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    Go End
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2 text-xs">
+              <button
+                onClick={() => handleTraceBoundary('bed')}
+                disabled={tracingBoundary}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <span>{tracingBoundary ? 'Tracing...' : 'Trace 0 → End Box (Pen UP)'}</span>
+              </button>
+              <button
+                onClick={() => handleTraceBoundary('pcb')}
+                disabled={tracingBoundary}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 px-3 py-1.5 font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+              >
+                <span>Trace PCB Footprint (Pen UP)</span>
+              </button>
+            </div>
+          </div>
+
           <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
             <div className="flex items-center justify-between mb-2 text-xs">
               <span className="font-bold text-slate-900">
-                Live CNC Bed Representation ({profile?.work_area_x} × {profile?.work_area_y} mm)
+                Live CNC Bed Representation (0,0 → {profile?.work_area_x} × {profile?.work_area_y} mm)
               </span>
               <span className="font-mono text-emerald-700 font-semibold">{telemetry.status}</span>
             </div>
