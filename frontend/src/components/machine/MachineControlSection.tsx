@@ -1,0 +1,750 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertOctagon,
+  AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  CheckCircle2,
+  Cpu,
+  Crosshair,
+  Home,
+  Pause,
+  Play,
+  RotateCcw,
+  ShieldCheck,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
+import { useStudioStore } from '../../store/useStudioStore';
+import {
+  buildEstopCommand,
+  buildHomeCommand,
+  buildJogCommand,
+  buildResetCommand,
+  buildSetOriginCommand,
+  sharedSerialClient,
+  translateGcodeLineForController,
+  validateHardwareCombination,
+} from '../../hardware/hal';
+import { WebSerialClient } from '../../hardware/webSerial';
+import { api } from '../../services/api';
+
+const JOG_STEPS = [0.1, 0.5, 1, 5, 10, 25];
+
+export const MachineControlSection: React.FC = () => {
+  const {
+    currentProject,
+    machineProfiles,
+    toolpathConfig,
+    setToolpathConfig,
+    gcodeText,
+    gcodeValidation,
+    setGcodeValidation,
+    telemetry,
+    updateTelemetry,
+    addSerialLog,
+    notify,
+  } = useStudioStore();
+
+  const [baudRate, setBaudRate] = useState(115200);
+  const [jogStep, setJogStep] = useState(5);
+  const [jogSpeed, setJogSpeed] = useState(800);
+  const [manualX, setManualX] = useState('0');
+  const [manualY, setManualY] = useState('0');
+  const [servoAngle, setServoAngle] = useState(90);
+
+  // Safety gate before automatic job execution
+  const [safetyChecks, setSafetyChecks] = useState({
+    hardwareConfirmed: false,
+    calibrationConfirmed: false,
+    originConfirmed: false,
+    workspaceConfirmed: false,
+  });
+
+  const jobAbortRef = useRef(false);
+  const jobPauseRef = useRef(false);
+  const bedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const profile =
+    machineProfiles.find((p) => p.id === toolpathConfig.machine_profile_id) || machineProfiles[0];
+  const hwCheck = profile ? validateHardwareCombination(profile) : { compatible: true, errors: [], warnings: [] };
+
+  useEffect(() => {
+    if (profile) {
+      setBaudRate(profile.baud_rate);
+      setServoAngle(profile.servo_pen_up_angle);
+    }
+  }, [profile?.id]);
+
+  // Draw live CNC Machine Visual Bed
+  useEffect(() => {
+    const canvas = bedCanvasRef.current;
+    if (!canvas || !profile) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillRect(0, 0, w, h);
+
+    const pad = 22;
+    const scale = Math.min((w - pad * 2) / profile.work_area_x, (h - pad * 2) / profile.work_area_y);
+    const ox = (w - profile.work_area_x * scale) / 2;
+    const oy = h - (h - profile.work_area_y * scale) / 2;
+    const toX = (mx: number) => ox + mx * scale;
+    const toY = (my: number) => oy - my * scale;
+
+    // Work area
+    ctx.fillStyle = '#FFFFFF';
+    ctx.strokeStyle = '#94A3B8';
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(toX(0), toY(profile.work_area_y), profile.work_area_x * scale, profile.work_area_y * scale);
+    ctx.strokeRect(toX(0), toY(profile.work_area_y), profile.work_area_x * scale, profile.work_area_y * scale);
+
+    // PCB footprint box
+    if (currentProject && currentProject.pcb_width > 0) {
+      const px0 = toolpathConfig.origin_x;
+      const py0 = toolpathConfig.origin_y;
+      const pw = currentProject.pcb_width;
+      const ph = currentProject.pcb_height;
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.12)';
+      ctx.strokeStyle = '#10B981';
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(toX(px0), toY(py0 + ph), pw * scale, ph * scale);
+      ctx.strokeRect(toX(px0), toY(py0 + ph), pw * scale, ph * scale);
+    }
+
+    // Gantry crosshair + Toolhead
+    const hx = toX(telemetry.x);
+    const hy = toY(telemetry.y);
+    ctx.strokeStyle = 'rgba(37, 99, 235, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(toX(0), hy);
+    ctx.lineTo(toX(profile.work_area_x), hy);
+    ctx.moveTo(hx, toY(0));
+    ctx.lineTo(hx, toY(profile.work_area_y));
+    ctx.stroke();
+
+    ctx.fillStyle = telemetry.penDown ? '#059669' : '#2563EB';
+    ctx.beginPath();
+    ctx.arc(hx, hy, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }, [profile, telemetry.x, telemetry.y, telemetry.penDown, currentProject, toolpathConfig.origin_x, toolpathConfig.origin_y]);
+
+  const handleConnectWebSerial = async () => {
+    if (!hwCheck.compatible) {
+      notify('error', 'Hardware Incompatible', hwCheck.errors[0]);
+      return;
+    }
+    try {
+      await sharedSerialClient.connect(baudRate);
+      sharedSerialClient.onLine = (line) => addSerialLog('rx', line);
+      sharedSerialClient.onDisconnect = (reason) => {
+        jobAbortRef.current = true;
+        updateTelemetry({
+          connected: false,
+          connectionMode: 'disconnected',
+          status: 'ALARM',
+          currentOperation: `Connection lost: ${reason}`,
+        });
+        notify('error', 'Controller Disconnected', 'Job halted safely. Do not auto-resume without re-homing.');
+      };
+
+      const pingCmd = profile?.controller === 'arduino_nano_custom' ? 'PING' : '?';
+      addSerialLog('tx', pingCmd);
+      const resp = await sharedSerialClient.sendCommand(pingCmd, true, 4000);
+      addSerialLog('rx', resp);
+
+      updateTelemetry({
+        connected: true,
+        connectionMode: 'web_serial',
+        status: 'IDLE',
+        currentOperation: 'Connected via Web Serial',
+        hardwareValidated: true,
+      });
+      notify('success', 'CNC Controller Connected', `Handshake: ${resp}`);
+    } catch (err: any) {
+      notify('error', 'Web Serial Connection Failed', err.message);
+      addSerialLog('sys', `Connection error: ${err.message}`);
+    }
+  };
+
+  const handleConnectVirtual = () => {
+    if (!hwCheck.compatible) {
+      notify('error', 'Hardware Incompatible', hwCheck.errors[0]);
+      return;
+    }
+    updateTelemetry({
+      connected: true,
+      connectionMode: 'virtual_sim',
+      status: 'IDLE',
+      currentOperation: 'Virtual CNC Controller Ready',
+      hardwareValidated: true,
+    });
+    addSerialLog('sys', `Connected to Virtual CNC Simulator (${profile?.name})`);
+    notify('info', 'Virtual CNC Simulator Active', 'Commands execute against local software telemetry.');
+  };
+
+  const handleDisconnect = async () => {
+    jobAbortRef.current = true;
+    if (telemetry.connectionMode === 'web_serial') {
+      await sharedSerialClient.disconnect();
+    }
+    updateTelemetry({
+      connected: false,
+      connectionMode: 'disconnected',
+      status: 'DISCONNECTED',
+      currentOperation: 'Disconnected',
+    });
+    addSerialLog('sys', 'Disconnected from controller.');
+  };
+
+  const sendRawCommand = async (cmd: string) => {
+    if (!telemetry.connected) {
+      notify('warning', 'Machine not connected', 'Connect via Web Serial or Virtual CNC Simulator first.');
+      return;
+    }
+    addSerialLog('tx', cmd);
+    if (telemetry.connectionMode === 'web_serial') {
+      try {
+        const resp = await sharedSerialClient.sendCommand(cmd, true, 8000);
+        addSerialLog('rx', resp);
+      } catch (err: any) {
+        addSerialLog('sys', `Serial error: ${err.message}`);
+        notify('error', 'Command Failed', err.message);
+      }
+    } else {
+      addSerialLog('rx', `OK (${cmd})`);
+    }
+  };
+
+  const handleJog = async (dx: number, dy: number, dz: number) => {
+    if (!profile) return;
+    if (telemetry.status === 'ESTOP') {
+      notify('error', 'E-STOP Active', 'Reset machine before jogging.');
+      return;
+    }
+    const nx = Math.max(0, Math.min(profile.work_area_x, telemetry.x + dx));
+    const ny = Math.max(0, Math.min(profile.work_area_y, telemetry.y + dy));
+    const nz = Math.max(-10, Math.min(profile.work_area_z, telemetry.z + dz));
+    const cmd = buildJogCommand(dx, dy, dz, jogSpeed, profile);
+    await sendRawCommand(cmd);
+    updateTelemetry({
+      x: Number(nx.toFixed(2)),
+      y: Number(ny.toFixed(2)),
+      z: Number(nz.toFixed(2)),
+      penDown: dz < 0 ? true : dz > 0 ? false : telemetry.penDown,
+    });
+  };
+
+  const handlePenToggle = async (down: boolean) => {
+    if (!profile) return;
+    const ang = down ? profile.servo_pen_down_angle : profile.servo_pen_up_angle;
+    const cmd =
+      profile.controller === 'arduino_nano_custom'
+        ? down
+          ? 'PEN DOWN'
+          : 'PEN UP'
+        : `M3 S${ang}`;
+    await sendRawCommand(cmd);
+    setServoAngle(ang);
+    updateTelemetry({ penDown: down, servoAngle: ang, z: down ? 0 : toolpathConfig.safe_z });
+  };
+
+  const handleSetOrigin = async () => {
+    if (!profile) return;
+    await sendRawCommand(buildSetOriginCommand(profile));
+    updateTelemetry({ x: 0, y: 0, calibrated: true });
+    notify('success', 'Work Origin Set', 'Current position marked as (0, 0) mm.');
+  };
+
+  const handleHome = async () => {
+    if (!profile) return;
+    await sendRawCommand(buildHomeCommand(profile));
+    updateTelemetry({ x: 0, y: 0, z: toolpathConfig.safe_z, penDown: false, calibrated: true });
+    notify('success', 'Machine Homed');
+  };
+
+  const handleManualMove = async () => {
+    if (!profile) return;
+    const tx = parseFloat(manualX);
+    const ty = parseFloat(manualY);
+    if (isNaN(tx) || isNaN(ty) || tx < 0 || ty < 0 || tx > profile.work_area_x || ty > profile.work_area_y) {
+      notify('error', 'Invalid Target Coordinates', `Stay within 0..${profile.work_area_x} x 0..${profile.work_area_y} mm.`);
+      return;
+    }
+    const cmd =
+      profile.controller === 'arduino_nano_custom'
+        ? `MOVE X${tx.toFixed(2)} Y${ty.toFixed(2)} F${jogSpeed}`
+        : `G0 X${tx.toFixed(2)} Y${ty.toFixed(2)}`;
+    await sendRawCommand(cmd);
+    updateTelemetry({ x: tx, y: ty });
+  };
+
+  const handleStartJob = async () => {
+    if (!profile) return;
+    if (!telemetry.connected) {
+      notify('error', 'Connect Machine First');
+      return;
+    }
+    if (!gcodeText.trim()) {
+      notify('error', 'No G-code Loaded', 'Generate G-code before starting a job.');
+      return;
+    }
+
+    // Always validate G-code before running
+    const val = await api.validateGcode(gcodeText, profile.id);
+    setGcodeValidation(val);
+    if (!val.valid) {
+      notify('error', 'G-Code Validation Failed', 'Never execute unvalidated or out-of-bounds G-code.');
+      return;
+    }
+
+    const allChecked =
+      safetyChecks.hardwareConfirmed &&
+      safetyChecks.calibrationConfirmed &&
+      safetyChecks.originConfirmed &&
+      safetyChecks.workspaceConfirmed;
+    if (!allChecked) {
+      notify('warning', 'Safety Confirmation Required', 'Complete all 4 safety checks before starting.');
+      return;
+    }
+
+    const rawLines = gcodeText.split(/\r?\n/).filter((l) => l.split(';')[0].trim().length > 0);
+    jobAbortRef.current = false;
+    jobPauseRef.current = false;
+    const startedAt = Date.now();
+    const state = { curX: telemetry.x, curY: telemetry.y, curFeed: 600, absMode: true };
+
+    updateTelemetry({
+      status: 'RUNNING',
+      currentOperation: `Executing ${currentProject?.name || 'PCB Job'}`,
+      totalLines: rawLines.length,
+      currentLine: 0,
+      progressPercent: 0,
+    });
+
+    for (let i = 0; i < rawLines.length; i++) {
+      if (jobAbortRef.current) {
+        updateTelemetry({ status: 'ESTOP', currentOperation: 'Job Aborted', penDown: false });
+        return;
+      }
+      while (jobPauseRef.current) {
+        await new Promise((r) => setTimeout(r, 150));
+        if (jobAbortRef.current) return;
+      }
+
+      const cmds = translateGcodeLineForController(rawLines[i], profile, state);
+      for (const cmd of cmds) {
+        addSerialLog('tx', cmd);
+        if (telemetry.connectionMode === 'web_serial') {
+          try {
+            const ack = await sharedSerialClient.sendCommand(cmd, true, 12000);
+            addSerialLog('rx', ack);
+            if (ack.startsWith('ERR')) {
+              jobAbortRef.current = true;
+              updateTelemetry({ status: 'ALARM', currentOperation: `Controller Error: ${ack}` });
+              notify('error', 'Controller Reported Error', ack);
+              return;
+            }
+          } catch (err: any) {
+            jobAbortRef.current = true;
+            updateTelemetry({ status: 'ALARM', currentOperation: `Communication lost: ${err.message}` });
+            notify('error', 'Communication Lost', 'Job halted. Never auto-resume after connection failure.');
+            return;
+          }
+        } else {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+
+      const elapsed = (Date.now() - startedAt) / 1000;
+      const pct = Math.round(((i + 1) / rawLines.length) * 100);
+      const estRem = pct > 0 ? Math.max(0, (elapsed / pct) * (100 - pct)) : 0;
+      updateTelemetry({
+        x: Number(state.curX.toFixed(2)),
+        y: Number(state.curY.toFixed(2)),
+        penDown: rawLines[i].includes(`S${profile.servo_pen_down_angle}`)
+          ? true
+          : rawLines[i].includes(`S${profile.servo_pen_up_angle}`)
+          ? false
+          : telemetry.penDown,
+        currentLine: i + 1,
+        progressPercent: pct,
+        elapsedSec: Math.round(elapsed),
+        estimatedRemainingSec: Math.round(estRem),
+      });
+    }
+
+    updateTelemetry({
+      status: 'IDLE',
+      currentOperation: 'Job Confirmed Complete',
+      progressPercent: 100,
+      penDown: false,
+    });
+    notify('success', 'CNC Job Completed', 'Controller confirmed final command.');
+  };
+
+  return (
+    <div className="max-w-7xl mx-auto space-y-5">
+      {/* Connection & Profile Bar */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200">
+            <Cpu className="h-5 w-5" />
+          </div>
+          <div>
+            <div className="text-sm font-bold text-slate-900">CNC Machine Controller & HAL</div>
+            <div className="text-xs text-slate-500">
+              Web Serial API ({WebSerialClient.isSupported() ? 'Supported' : 'Use Chrome/Edge'}) or Virtual Simulator
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <select
+            value={toolpathConfig.machine_profile_id}
+            onChange={(e) => setToolpathConfig({ machine_profile_id: e.target.value })}
+            className="rounded-lg border border-slate-300 px-2.5 py-2 font-medium"
+          >
+            {machineProfiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={baudRate}
+            onChange={(e) => setBaudRate(Number(e.target.value))}
+            className="rounded-lg border border-slate-300 px-2.5 py-2 font-mono"
+          >
+            {[9600, 57600, 115200, 250000].map((b) => (
+              <option key={b} value={b}>
+                {b} baud
+              </option>
+            ))}
+          </select>
+
+          {!telemetry.connected ? (
+            <>
+              <button
+                onClick={handleConnectWebSerial}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 font-semibold text-white hover:bg-emerald-700"
+              >
+                <Wifi className="h-3.5 w-3.5" />
+                <span>Connect USB Serial</span>
+              </button>
+              <button
+                onClick={handleConnectVirtual}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <span>Virtual Simulator</span>
+              </button>
+            </>
+          ) : (
+            <button
+              onClick={handleDisconnect}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-3.5 py-2 font-semibold text-red-700 hover:bg-red-100"
+            >
+              <WifiOff className="h-3.5 w-3.5" />
+              <span>Disconnect</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Hardware Validation Alert */}
+      {(!hwCheck.compatible || hwCheck.warnings.length > 0) && (
+        <div
+          className={`rounded-2xl border p-4 text-xs space-y-1 ${
+            hwCheck.compatible ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-red-300 bg-red-50 text-red-900'
+          }`}
+        >
+          <div className="flex items-center gap-2 font-bold">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>Hardware & Driver Validation ({profile?.motor_type} + {profile?.driver_type})</span>
+          </div>
+          {hwCheck.errors.map((e, i) => (
+            <p key={i} className="font-semibold">{e}</p>
+          ))}
+          {hwCheck.warnings.map((w, i) => (
+            <p key={i}>{w}</p>
+          ))}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Manual Jogging & Servo Control */}
+        <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-slate-900">Manual CNC Jogging Panel</h2>
+            <span className="font-mono text-xs text-slate-600">
+              X:{telemetry.x.toFixed(1)} Y:{telemetry.y.toFixed(1)} Z:{telemetry.z.toFixed(1)}
+            </span>
+          </div>
+
+          {/* Step Increment Selector */}
+          <div>
+            <div className="text-[11px] font-semibold text-slate-500 mb-1.5">Step Increment (mm)</div>
+            <div className="grid grid-cols-6 gap-1.5">
+              {JOG_STEPS.map((st) => (
+                <button
+                  key={st}
+                  onClick={() => setJogStep(st)}
+                  className={`rounded-lg py-1.5 font-mono text-xs font-semibold border ${
+                    jogStep === st
+                      ? 'border-emerald-500 bg-emerald-50 text-emerald-700'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* XY + Z Directional Pad */}
+          <div className="grid grid-cols-4 gap-3 items-center pt-1">
+            <div className="col-span-3 grid grid-cols-3 gap-2 max-w-[210px] mx-auto">
+              <div />
+              <button
+                onClick={() => handleJog(0, jogStep, 0)}
+                className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
+              >
+                <ArrowUp className="h-4 w-4" />
+                <span>Y+</span>
+              </button>
+              <div />
+              <button
+                onClick={() => handleJog(-jogStep, 0, 0)}
+                className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                <span>X-</span>
+              </button>
+              <button
+                onClick={handleHome}
+                title="Home (0,0)"
+                className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-white py-2.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50"
+              >
+                <Home className="h-4 w-4" />
+                <span>Home</span>
+              </button>
+              <button
+                onClick={() => handleJog(jogStep, 0, 0)}
+                className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
+              >
+                <ArrowRight className="h-4 w-4" />
+                <span>X+</span>
+              </button>
+              <div />
+              <button
+                onClick={() => handleJog(0, -jogStep, 0)}
+                className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
+              >
+                <ArrowDown className="h-4 w-4" />
+                <span>Y-</span>
+              </button>
+              <div />
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <button
+                onClick={() => handleJog(0, 0, jogStep)}
+                className="rounded-xl border border-slate-300 bg-slate-50 py-3 text-xs font-bold hover:bg-sky-50"
+              >
+                Z UP
+              </button>
+              <button
+                onClick={() => handleJog(0, 0, -jogStep)}
+                className="rounded-xl border border-slate-300 bg-slate-50 py-3 text-xs font-bold hover:bg-sky-50"
+              >
+                Z DOWN
+              </button>
+            </div>
+          </div>
+
+          {/* Speed & Servo Pen Controls */}
+          <div className="grid grid-cols-2 gap-3 text-xs pt-2 border-t border-slate-100">
+            <div>
+              <label className="font-semibold text-slate-700">Jog Speed ({jogSpeed} mm/min)</label>
+              <input
+                type="range"
+                min={100}
+                max={2000}
+                step={50}
+                value={jogSpeed}
+                onChange={(e) => setJogSpeed(Number(e.target.value))}
+                className="mt-1 w-full accent-emerald-600"
+              />
+            </div>
+            <div>
+              <label className="font-semibold text-slate-700">Servo Angle ({servoAngle}°)</label>
+              <input
+                type="range"
+                min={0}
+                max={180}
+                value={servoAngle}
+                onChange={(e) => {
+                  const a = Number(e.target.value);
+                  setServoAngle(a);
+                  sendRawCommand(profile?.controller === 'arduino_nano_custom' ? `PEN ANGLE ${a}` : `M3 S${a}`);
+                }}
+                className="mt-1 w-full accent-emerald-600"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2 text-xs">
+            <button
+              onClick={() => handlePenToggle(false)}
+              className="flex-1 rounded-lg border border-slate-300 bg-white py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Pen UP
+            </button>
+            <button
+              onClick={() => handlePenToggle(true)}
+              className="flex-1 rounded-lg border border-emerald-600 bg-emerald-50 py-1.5 font-semibold text-emerald-700 hover:bg-emerald-100"
+            >
+              Pen DOWN
+            </button>
+            <button
+              onClick={handleSetOrigin}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+              <span>Set Origin</span>
+            </button>
+          </div>
+
+          {/* Manual Coordinate Entry */}
+          <div className="flex items-end gap-2 text-xs pt-2 border-t border-slate-100">
+            <div className="flex-1">
+              <label className="block font-semibold text-slate-600 mb-1">Go To X (mm)</label>
+              <input
+                type="number"
+                value={manualX}
+                onChange={(e) => setManualX(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+              />
+            </div>
+            <div className="flex-1">
+              <label className="block font-semibold text-slate-600 mb-1">Go To Y (mm)</label>
+              <input
+                type="number"
+                value={manualY}
+                onChange={(e) => setManualY(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+              />
+            </div>
+            <button
+              onClick={handleManualMove}
+              className="rounded-lg bg-slate-900 px-3.5 py-1.5 font-semibold text-white hover:bg-slate-800"
+            >
+              Move
+            </button>
+          </div>
+        </div>
+
+        {/* Visual CNC Bed + Job Execution & Safety Gate */}
+        <div className="lg:col-span-7 flex flex-col gap-4">
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="flex items-center justify-between mb-2 text-xs">
+              <span className="font-bold text-slate-900">
+                Live CNC Bed Representation ({profile?.work_area_x} × {profile?.work_area_y} mm)
+              </span>
+              <span className="font-mono text-emerald-700 font-semibold">{telemetry.status}</span>
+            </div>
+            <canvas ref={bedCanvasRef} className="w-full h-56 rounded-xl border border-slate-200" />
+          </div>
+
+          {/* Pre-Flight Safety Confirmation & Execution Controls */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <ShieldCheck className="h-4 w-4 text-emerald-600" />
+              <span>Pre-Job Safety Checklist & Execution</span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+              {[
+                ['hardwareConfirmed', '1. Motor/Driver & Tool verified compatible'],
+                ['calibrationConfirmed', '2. Machine axes calibrated & homed'],
+                ['originConfirmed', '3. PCB clamped & (0,0) work origin set'],
+                ['workspaceConfirmed', '4. G-code validated inside working area'],
+              ].map(([key, label]) => (
+                <label
+                  key={key}
+                  className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={(safetyChecks as any)[key]}
+                    onChange={(e) => setSafetyChecks((s) => ({ ...s, [key]: e.target.checked }))}
+                    className="accent-emerald-600"
+                  />
+                  <span className="text-slate-700 font-medium">{label}</span>
+                </label>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                onClick={handleStartJob}
+                disabled={telemetry.status === 'RUNNING'}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                <Play className="h-3.5 w-3.5" />
+                <span>Start Manufacturing Job</span>
+              </button>
+              <button
+                onClick={() => {
+                  jobPauseRef.current = !jobPauseRef.current;
+                  updateTelemetry({ status: jobPauseRef.current ? 'PAUSED' : 'RUNNING' });
+                }}
+                disabled={telemetry.status !== 'RUNNING' && telemetry.status !== 'PAUSED'}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-40"
+              >
+                <Pause className="h-3.5 w-3.5" />
+                <span>{telemetry.status === 'PAUSED' ? 'Resume' : 'Pause'}</span>
+              </button>
+              <button
+                onClick={() => {
+                  jobAbortRef.current = true;
+                  if (profile) sendRawCommand(buildResetCommand(profile));
+                  updateTelemetry({ status: 'IDLE', currentOperation: 'Reset', progressPercent: 0 });
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Reset</span>
+              </button>
+              <button
+                onClick={() => {
+                  jobAbortRef.current = true;
+                  if (profile) sendRawCommand(buildEstopCommand(profile));
+                  updateTelemetry({ status: 'ESTOP', currentOperation: 'EMERGENCY STOP', penDown: false });
+                }}
+                className="ml-auto inline-flex items-center gap-1 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700"
+              >
+                <AlertOctagon className="h-3.5 w-3.5" />
+                <span>Emergency Stop</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
