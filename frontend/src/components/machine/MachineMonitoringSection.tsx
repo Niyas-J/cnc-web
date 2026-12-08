@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { Activity, Send, Terminal } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
 import { sharedSerialClient } from '../../hardware/hal';
+import { sharedBridgeClient } from '../../hardware/bridgeClient';
+import { sendFirebaseCommand } from '../../services/firebaseSync';
 
 export const MachineMonitoringSection: React.FC = () => {
   const { telemetry, serialLogs, addSerialLog, clearSerialLogs, notify } = useStudioStore();
@@ -20,6 +22,29 @@ export const MachineMonitoringSection: React.FC = () => {
       } catch (err: any) {
         addSerialLog('sys', err.message);
         notify('error', 'Serial send failed', err.message);
+      }
+    } else if (telemetry.connectionMode === 'local_bridge') {
+      try {
+        const resp = await sharedBridgeClient.sendCommand(cmd, 8000);
+        addSerialLog('rx', resp);
+      } catch (err: any) {
+        addSerialLog('sys', err.message);
+        notify('error', 'Bridge send failed', err.message);
+      }
+    } else if (telemetry.connectionMode === 'firebase_remote') {
+      const fbUrl = localStorage.getItem('cnc_fb_url') || '';
+      const fbDev = localStorage.getItem('cnc_fb_dev') || 'nano-cnc-1';
+      const fbTok = localStorage.getItem('cnc_fb_tok') || '';
+      if (!fbUrl) {
+        addSerialLog('sys', 'Firebase URL missing.');
+        return;
+      }
+      try {
+        await sendFirebaseCommand({ databaseUrl: fbUrl, deviceId: fbDev, authToken: fbTok }, cmd);
+        addSerialLog('rx', 'QUEUED -> Firebase RTDB');
+      } catch (err: any) {
+        addSerialLog('sys', err.message);
+        notify('error', 'Firebase send failed', err.message);
       }
     } else if (telemetry.connectionMode === 'virtual_sim') {
       addSerialLog('rx', `OK (${cmd})`);

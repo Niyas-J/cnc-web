@@ -143,6 +143,17 @@ def api_download_nano_firmware() -> PlainTextResponse:
     )
 
 
+@app.get("/api/bridge/script")
+def api_download_bridge_script() -> PlainTextResponse:
+    bridge_path = BASE_DIR.parent / "bridge" / "nano_serial_bridge.py"
+    if not bridge_path.exists():
+        raise HTTPException(status_code=404, detail="Bridge script not found.")
+    return PlainTextResponse(
+        bridge_path.read_text(encoding="utf-8"),
+        headers={"Content-Disposition": 'attachment; filename="nano_serial_bridge.py"'},
+    )
+
+
 # ---------- Projects CRUD ----------
 @app.get("/api/projects")
 def api_list_projects() -> List[Dict[str, Any]]:

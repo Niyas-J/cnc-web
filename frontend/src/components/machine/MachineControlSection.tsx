@@ -29,6 +29,13 @@ import {
   validateHardwareCombination,
 } from '../../hardware/hal';
 import { WebSerialClient } from '../../hardware/webSerial';
+import { sharedBridgeClient } from '../../hardware/bridgeClient';
+import {
+  publishFirebaseTelemetry,
+  sendFirebaseCommand,
+  subscribeFirebaseTelemetry,
+  testFirebaseConnection,
+} from '../../services/firebaseSync';
 import { api } from '../../services/api';
 import { JoystickControl } from './JoystickControl';
 
@@ -80,7 +87,17 @@ export const MachineControlSection: React.FC = () => {
   const [autoReleaseIdle, setAutoReleaseIdle] = useState(true);
   const [loadSenseEnabled, setLoadSenseEnabled] = useState(false);
   const [limitSwitchEnabled, setLimitSwitchEnabled] = useState(false);
+  // Load sense
   const [loadThreshold, setLoadThreshold] = useState(120);
+
+  // Alternative Connection Modes: Local Python Bridge + Firebase Live Sync
+  const [showAltConnect, setShowAltConnect] = useState(false);
+  const [bridgeUrl, setBridgeUrl] = useState('ws://127.0.0.1:8765');
+  const [firebaseUrl, setFirebaseUrl] = useState(() => localStorage.getItem('cnc_fb_url') || '');
+  const [firebaseDeviceId, setFirebaseDeviceId] = useState(() => localStorage.getItem('cnc_fb_dev') || 'nano-cnc-1');
+  const [firebaseToken, setFirebaseToken] = useState(() => localStorage.getItem('cnc_fb_tok') || '');
+  const [firebaseMirrorEnabled, setFirebaseMirrorEnabled] = useState(false);
+  const fbUnsubRef = useRef<(() => void) | null>(null);
 
   // Safety gate before automatic job execution
   const [safetyChecks, setSafetyChecks] = useState({
@@ -297,7 +314,13 @@ export const MachineControlSection: React.FC = () => {
     jobAbortRef.current = true;
     if (telemetry.connectionMode === 'web_serial') {
       await sharedSerialClient.disconnect();
+    } else if (telemetry.connectionMode === 'local_bridge') {
+      sharedBridgeClient.disconnect();
+    } else if (telemetry.connectionMode === 'firebase_remote') {
+      fbUnsubRef.current?.();
+      fbUnsubRef.current = null;
     }
+    setFirebaseMirrorEnabled(false);
     updateTelemetry({
       connected: false,
       connectionMode: 'disconnected',
@@ -306,6 +329,127 @@ export const MachineControlSection: React.FC = () => {
     });
     addSerialLog('sys', 'Disconnected from controller.');
   };
+
+  const handleConnectLocalBridge = async () => {
+    if (!hwCheck.compatible) {
+      notify('error', 'Hardware Incompatible', hwCheck.errors[0]);
+      return;
+    }
+    try {
+      const bridgeTel = await sharedBridgeClient.connect(bridgeUrl);
+      sharedBridgeClient.onLine = (line) => addSerialLog('rx', line);
+      sharedBridgeClient.onTelemetry = (t) => {
+        updateTelemetry({
+          x: typeof t.x === 'number' ? t.x : telemetry.x,
+          y: typeof t.y === 'number' ? t.y : telemetry.y,
+          z: typeof t.z === 'number' ? t.z : telemetry.z,
+        });
+      };
+      sharedBridgeClient.onDisconnect = (reason) => {
+        jobAbortRef.current = true;
+        updateTelemetry({
+          connected: false,
+          connectionMode: 'disconnected',
+          status: 'ALARM',
+          currentOperation: `Bridge disconnected: ${reason}`,
+        });
+      };
+      updateTelemetry({
+        connected: true,
+        connectionMode: 'local_bridge',
+        status: 'IDLE',
+        x: Number(bridgeTel.x || 0),
+        y: Number(bridgeTel.y || 0),
+        currentOperation: `Local Python Bridge (${bridgeTel.port || 'COM'})`,
+        hardwareValidated: true,
+      });
+      addSerialLog('sys', `Connected via Local Bridge (${bridgeUrl}) -> ${bridgeTel.port || 'Nano'}`);
+      notify('success', 'Connected via Local Python Bridge', `Serial Port: ${bridgeTel.port || 'Ready'}`);
+    } catch (err: any) {
+      notify('error', 'Local Bridge Connection Failed', err.message);
+      addSerialLog('sys', `Bridge error: ${err.message}`);
+    }
+  };
+
+  const handleConnectFirebaseRemote = async () => {
+    if (!firebaseUrl.trim().startsWith('https://')) {
+      notify('warning', 'Firebase RTDB URL Required', 'Enter your https://<project>-default-rtdb.firebaseio.com URL.');
+      return;
+    }
+    localStorage.setItem('cnc_fb_url', firebaseUrl.trim());
+    localStorage.setItem('cnc_fb_dev', firebaseDeviceId.trim() || 'nano-cnc-1');
+    localStorage.setItem('cnc_fb_tok', firebaseToken.trim());
+
+    try {
+      await testFirebaseConnection({
+        databaseUrl: firebaseUrl,
+        deviceId: firebaseDeviceId,
+        authToken: firebaseToken,
+      });
+      fbUnsubRef.current?.();
+      fbUnsubRef.current = subscribeFirebaseTelemetry(
+        { databaseUrl: firebaseUrl, deviceId: firebaseDeviceId, authToken: firebaseToken },
+        (data) => {
+          updateTelemetry({
+            x: typeof data.x === 'number' ? data.x : telemetry.x,
+            y: typeof data.y === 'number' ? data.y : telemetry.y,
+            z: typeof data.z === 'number' ? data.z : telemetry.z,
+            penDown: typeof data.penDown === 'boolean' ? data.penDown : telemetry.penDown,
+            servoAngle: typeof data.servoAngle === 'number' ? data.servoAngle : telemetry.servoAngle,
+            status: (data.status as any) || telemetry.status,
+            currentOperation: data.currentOperation || 'Firebase Live Stream Active',
+            progressPercent: typeof data.progressPercent === 'number' ? data.progressPercent : telemetry.progressPercent,
+          });
+          if (data.lastLine) addSerialLog('rx', `[FB] ${data.lastLine}`);
+        },
+        (err) => addSerialLog('sys', err)
+      );
+      updateTelemetry({
+        connected: true,
+        connectionMode: 'firebase_remote',
+        status: 'IDLE',
+        currentOperation: `Firebase Live Remote (${firebaseDeviceId})`,
+        hardwareValidated: true,
+      });
+      addSerialLog('sys', `Connected to Firebase Live RTDB for device '${firebaseDeviceId}'`);
+      notify('success', 'Firebase Live Connected', 'Streaming live movements and remote commands.');
+    } catch (err: any) {
+      notify('error', 'Firebase Connection Failed', err.message);
+    }
+  };
+
+  // Mirror live local movements to Firebase when Host Mirror is enabled
+  useEffect(() => {
+    if (!firebaseMirrorEnabled || !firebaseUrl.trim() || telemetry.connectionMode === 'firebase_remote') return;
+    const t = window.setTimeout(() => {
+      void publishFirebaseTelemetry(
+        { databaseUrl: firebaseUrl, deviceId: firebaseDeviceId, authToken: firebaseToken },
+        {
+          x: telemetry.x,
+          y: telemetry.y,
+          z: telemetry.z,
+          penDown: telemetry.penDown,
+          servoAngle: telemetry.servoAngle,
+          status: telemetry.status,
+          currentOperation: telemetry.currentOperation,
+          progressPercent: telemetry.progressPercent,
+          updatedAt: Date.now(),
+        }
+      ).catch(() => {});
+    }, 150);
+    return () => clearTimeout(t);
+  }, [
+    firebaseMirrorEnabled,
+    firebaseUrl,
+    firebaseDeviceId,
+    firebaseToken,
+    telemetry.x,
+    telemetry.y,
+    telemetry.z,
+    telemetry.penDown,
+    telemetry.status,
+    telemetry.progressPercent,
+  ]);
 
   const sendRawCommand = async (cmd: string) => {
     if (!telemetry.connected) {
@@ -334,6 +478,25 @@ export const MachineControlSection: React.FC = () => {
       } catch (err: any) {
         addSerialLog('sys', `Serial error: ${err.message}`);
         notify('error', 'Command Failed', err.message);
+      }
+    } else if (telemetry.connectionMode === 'local_bridge') {
+      try {
+        const resp = await sharedBridgeClient.sendCommand(cmd, 12000);
+        addSerialLog('rx', resp);
+      } catch (err: any) {
+        addSerialLog('sys', `Bridge error: ${err.message}`);
+        notify('error', 'Bridge Command Failed', err.message);
+      }
+    } else if (telemetry.connectionMode === 'firebase_remote') {
+      try {
+        await sendFirebaseCommand(
+          { databaseUrl: firebaseUrl, deviceId: firebaseDeviceId, authToken: firebaseToken },
+          cmd
+        );
+        addSerialLog('rx', 'QUEUED -> Firebase RTDB');
+      } catch (err: any) {
+        addSerialLog('sys', `Firebase send error: ${err.message}`);
+        notify('error', 'Firebase Command Failed', err.message);
       }
     } else {
       addSerialLog('rx', `OK (${cmd})`);
@@ -622,9 +785,12 @@ export const MachineControlSection: React.FC = () => {
           cmd = `STEPMOVE X${targetStepX} Y${targetStepY} D${minStepDelayUs}`;
         }
         addSerialLog('tx', cmd);
-        if (telemetry.connectionMode === 'web_serial') {
+        if (telemetry.connectionMode === 'web_serial' || telemetry.connectionMode === 'local_bridge') {
           try {
-            const ack = await sharedSerialClient.sendCommand(cmd, true, 12000);
+            const ack =
+              telemetry.connectionMode === 'web_serial'
+                ? await sharedSerialClient.sendCommand(cmd, true, 12000)
+                : await sharedBridgeClient.sendCommand(cmd, 12000);
             addSerialLog('rx', ack);
             if (ack.startsWith('WARN LOAD_RETURN')) {
               jobAbortRef.current = true;
@@ -652,6 +818,20 @@ export const MachineControlSection: React.FC = () => {
             jobAbortRef.current = true;
             updateTelemetry({ status: 'ALARM', currentOperation: `Communication lost: ${err.message}` });
             notify('error', 'Communication Lost', 'Job halted. Never auto-resume after connection failure.');
+            return;
+          }
+        } else if (telemetry.connectionMode === 'firebase_remote') {
+          try {
+            await sendFirebaseCommand(
+              { databaseUrl: firebaseUrl, deviceId: firebaseDeviceId, authToken: firebaseToken },
+              cmd
+            );
+            addSerialLog('rx', 'QUEUED -> Firebase');
+            await new Promise((r) => setTimeout(r, 120));
+          } catch (err: any) {
+            jobAbortRef.current = true;
+            updateTelemetry({ status: 'ALARM', currentOperation: `Firebase lost: ${err.message}` });
+            notify('error', 'Firebase Sync Lost', 'Job halted safely.');
             return;
           }
         } else {
@@ -778,8 +958,115 @@ export const MachineControlSection: React.FC = () => {
           >
             {showDumpGuide ? 'Hide Nano Upload Guide' : 'Arduino Nano Code / Upload'}
           </button>
+          <button
+            type="button"
+            onClick={() => setShowAltConnect((s) => !s)}
+            className="rounded-xl border border-emerald-600 bg-emerald-50 px-3 py-2 font-semibold text-emerald-800 hover:bg-emerald-100"
+          >
+            {showAltConnect ? 'Hide Bridge / Firebase' : 'Bridge & Firebase Live'}
+          </button>
         </div>
       </div>
+
+      {/* Alternative Connection Methods: Local Python Serial Bridge + Firebase Live Cloud + Arduino IDE */}
+      {showAltConnect && (
+        <div className="rounded-2xl border border-emerald-200 bg-white p-5 shadow-sm space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                Alternative Connections: Local Python Bridge, Arduino IDE &amp; Firebase Live Movements
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Arduino IDE is used to upload the firmware once (close Serial Monitor afterward). Then connect via USB Web Serial, Local Python Bridge, or Firebase Live.
+              </p>
+            </div>
+            <a
+              href="/api/bridge/script"
+              download="nano_serial_bridge.py"
+              className="rounded-lg bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800"
+            >
+              Download nano_serial_bridge.py
+            </a>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Local Python Serial Bridge */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5">
+              <div className="font-bold text-slate-900">Option A: Local Python Serial Bridge (Any Browser)</div>
+              <p className="text-[11px] text-slate-600">
+                Runs on your PC (`pip install pyserial websockets requests`), auto-detects CH340/Nano COM port, and streams live movements to this web app.
+              </p>
+              <code className="block rounded-lg bg-slate-900 text-emerald-300 px-2.5 py-1.5 font-mono text-[10px]">
+                python nano_serial_bridge.py --baud {baudRate}
+              </code>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={bridgeUrl}
+                  onChange={(e) => setBridgeUrl(e.target.value)}
+                  className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                />
+                <button
+                  type="button"
+                  onClick={handleConnectLocalBridge}
+                  className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-700"
+                >
+                  Connect Bridge
+                </button>
+              </div>
+            </div>
+
+            {/* Firebase Live Access & Telemetry */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5">
+              <div className="font-bold text-slate-900">Option B: Firebase Realtime Live Movements</div>
+              <p className="text-[11px] text-slate-600">
+                Stream live X/Y/Z movements and control your Nano remotely from any phone/PC via Firebase RTDB (free Spark tier).
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  placeholder="https://your-app-default-rtdb.firebaseio.com"
+                  value={firebaseUrl}
+                  onChange={(e) => setFirebaseUrl(e.target.value)}
+                  className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                />
+                <input
+                  type="text"
+                  placeholder="Device ID (nano-cnc-1)"
+                  value={firebaseDeviceId}
+                  onChange={(e) => setFirebaseDeviceId(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                />
+                <input
+                  type="password"
+                  placeholder="Optional DB Auth Token"
+                  value={firebaseToken}
+                  onChange={(e) => setFirebaseToken(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={firebaseMirrorEnabled}
+                    onChange={(e) => setFirebaseMirrorEnabled(e.target.checked)}
+                    className="accent-emerald-600"
+                  />
+                  <span>Broadcast local USB live to Firebase</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={handleConnectFirebaseRemote}
+                  className="rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-700"
+                >
+                  Connect Firebase Live
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Arduino Nano Firmware Upload ("Dump") Guide */}
       {(showDumpGuide || (telemetry.connected && telemetry.connectionMode === 'web_serial' && !firmwareResponded)) && (

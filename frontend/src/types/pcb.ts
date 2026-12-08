@@ -268,7 +268,7 @@ export interface HistoryItem {
 
 export interface MachineTelemetry {
   connected: boolean;
-  connectionMode: 'disconnected' | 'web_serial' | 'virtual_sim';
+  connectionMode: 'disconnected' | 'web_serial' | 'local_bridge' | 'firebase_remote' | 'virtual_sim';
   status: 'DISCONNECTED' | 'IDLE' | 'RUNNING' | 'PAUSED' | 'ALARM' | 'ESTOP';
   x: number;
   y: number;
