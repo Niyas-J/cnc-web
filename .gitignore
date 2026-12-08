@@ -23,7 +23,10 @@ backend/data/
 # Environment & IDE
 .env
 .env.local
+.vercel/
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+
+.vercel
