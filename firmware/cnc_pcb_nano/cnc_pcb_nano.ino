@@ -107,13 +107,15 @@ void releaseMotors() {
 #endif
 }
 
-void moveLinear(float targetX, float targetY, float feedMmMin) {
+void moveLinear(float targetX, float targetY, float feedMmMin, bool allowNegative = false) {
   if (eStopActive) {
     Serial.println("ERR ESTOP_ACTIVE");
     return;
   }
-  targetX = constrain(targetX, 0.0, maxXMm);
-  targetY = constrain(targetY, 0.0, maxYMm);
+  float minLimit = allowNegative ? -maxXMm : 0.0;
+  float minLimitY = allowNegative ? -maxYMm : 0.0;
+  targetX = constrain(targetX, minLimit, maxXMm);
+  targetY = constrain(targetY, minLimitY, maxYMm);
 
   long targetStepsX = lround(targetX * STEPS_PER_MM);
   long targetStepsY = lround(targetY * STEPS_PER_MM);
@@ -216,6 +218,18 @@ void handleCommand(String cmd) {
     currentServoAngle = ang;
     Serial.print("OK PEN_ANGLE ");
     Serial.println(ang);
+  } else if (cmd.startsWith("SET_UP ")) {
+    penUpAngle = constrain(cmd.substring(7).toInt(), 0, 180);
+    Serial.print("OK PEN_UP_SET ");
+    Serial.println(penUpAngle);
+  } else if (cmd.startsWith("SET_DOWN ")) {
+    penDownAngle = constrain(cmd.substring(9).toInt(), 0, 180);
+    Serial.print("OK PEN_DOWN_SET ");
+    Serial.println(penDownAngle);
+  } else if (cmd.startsWith("LIMITS ")) {
+    maxXMm = max(10.0f, parseParam(cmd, "X", maxXMm));
+    maxYMm = max(10.0f, parseParam(cmd, "Y", maxYMm));
+    Serial.println("OK LIMITS_SET");
   } else if (cmd == "ORIGIN") {
     curX = 0.0;
     curY = 0.0;
@@ -225,18 +239,18 @@ void handleCommand(String cmd) {
   } else if (cmd == "HOME") {
     penServo.write(penUpAngle);
     currentServoAngle = penUpAngle;
-    moveLinear(0.0, 0.0, 1000.0);
+    moveLinear(0.0, 0.0, 1000.0, false);
     Serial.println("OK HOMED");
   } else if (cmd.startsWith("MOVE ")) {
     float tx = parseParam(cmd, "X", curX);
     float ty = parseParam(cmd, "Y", curY);
     float f  = parseParam(cmd, "F", 600.0);
-    moveLinear(tx, ty, f);
+    moveLinear(tx, ty, f, false);
   } else if (cmd.startsWith("JOG ")) {
     float dx = parseParam(cmd, "DX", 0.0);
     float dy = parseParam(cmd, "DY", 0.0);
     float f  = parseParam(cmd, "F", 600.0);
-    moveLinear(curX + dx, curY + dy, f);
+    moveLinear(curX + dx, curY + dy, f, true);
   } else {
     Serial.print("ERR UNKNOWN_CMD ");
     Serial.println(cmd);

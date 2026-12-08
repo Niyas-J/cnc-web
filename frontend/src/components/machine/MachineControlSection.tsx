@@ -30,6 +30,7 @@ import {
 } from '../../hardware/hal';
 import { WebSerialClient } from '../../hardware/webSerial';
 import { api } from '../../services/api';
+import { JoystickControl } from './JoystickControl';
 
 const JOG_STEPS = [0.1, 0.5, 1, 5, 10, 25];
 
@@ -58,6 +59,9 @@ export const MachineControlSection: React.FC = () => {
   const [endPointX, setEndPointX] = useState('150');
   const [endPointY, setEndPointY] = useState('150');
   const [tracingBoundary, setTracingBoundary] = useState(false);
+  const [controlTab, setControlTab] = useState<'joystick' | 'dpad'>('joystick');
+  const [startSet, setStartSet] = useState(false);
+  const [endSet, setEndSet] = useState(false);
 
   // Safety gate before automatic job execution
   const [safetyChecks, setSafetyChecks] = useState({
@@ -318,8 +322,12 @@ export const MachineControlSection: React.FC = () => {
       await api.saveMachineProfile(updatedProfile);
       const profiles = await api.listMachineProfiles();
       useStudioStore.setState({ machineProfiles: profiles });
+      if (profile.controller === 'arduino_nano_custom' && telemetry.connected) {
+        await sendRawCommand(`LIMITS X${updatedProfile.work_area_x} Y${updatedProfile.work_area_y}`);
+      }
       setEndPointX(String(updatedProfile.work_area_x));
       setEndPointY(String(updatedProfile.work_area_y));
+      setEndSet(true);
       updateTelemetry({ calibrated: true });
       notify(
         'success',
@@ -403,8 +411,38 @@ export const MachineControlSection: React.FC = () => {
   const handleSetOrigin = async () => {
     if (!profile) return;
     await sendRawCommand(buildSetOriginCommand(profile));
+    setStartSet(true);
     updateTelemetry({ x: 0, y: 0, calibrated: true });
-    notify('success', 'Work Origin Set', 'Current position marked as (0, 0) mm.');
+    notify('success', 'Starting Point (0, 0) Set', 'Motor position zeroed at your chosen start mark.');
+  };
+
+  const handleSaveServoAngle = async (kind: 'up' | 'down', angle: number) => {
+    if (!profile) return;
+    const clamped = Math.max(0, Math.min(180, Math.round(angle)));
+    if (profile.controller === 'arduino_nano_custom') {
+      await sendRawCommand(kind === 'up' ? `SET_UP ${clamped}` : `SET_DOWN ${clamped}`);
+    }
+    const updatedProfile = {
+      ...profile,
+      servo_pen_up_angle: kind === 'up' ? clamped : profile.servo_pen_up_angle,
+      servo_pen_down_angle: kind === 'down' ? clamped : profile.servo_pen_down_angle,
+    };
+    try {
+      await api.saveMachineProfile(updatedProfile);
+      const profiles = await api.listMachineProfiles();
+      useStudioStore.setState({ machineProfiles: profiles });
+      setToolpathConfig({
+        servo_up_angle: updatedProfile.servo_pen_up_angle,
+        servo_down_angle: updatedProfile.servo_pen_down_angle,
+      });
+      notify(
+        'success',
+        kind === 'up' ? `Pen UP Angle Saved (${clamped}°)` : `Pen DOWN Angle Saved (${clamped}°)`,
+        'Updated both machine profile and controller.'
+      );
+    } catch (err: any) {
+      notify('error', 'Failed to save servo angle', err.message);
+    }
   };
 
   const handleHome = async () => {
@@ -536,11 +574,21 @@ export const MachineControlSection: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto space-y-5">
-      {/* Beginner Quick-Guide Banner */}
+      {/* Manual Setup First Guide Banner */}
       <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-5 py-3.5 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <span className="font-bold">Quick Start Guide: </span>
-          <span>1. Pick your controller &amp; click <strong>Connect USB Serial</strong> (or <strong>Virtual Simulator</strong> to test) → 2. Jog to bottom-left corner of your board → 3. Click <strong>Set Origin</strong> → 4. Test <strong>Pen UP/DOWN</strong> → 5. Confirm safety checks &amp; Start!</span>
+          <span className="font-bold">Manual Setup First: </span>
+          <span>
+            1. <strong>Connect USB Serial</strong> (or Virtual Sim) → 2. Use the <strong>Joystick</strong> to move to where your object/string starts &amp; click <strong>Set 0,0</strong> → 3. Jog to the end &amp; click <strong>Use Current Pos</strong> → 4. Slide servo (e.g. 90° → 40°) &amp; save UP/DOWN → 5. Start Job!
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 font-semibold">
+          <span className={`rounded-full px-2 py-0.5 ${startSet ? 'bg-emerald-600 text-white' : 'bg-white border border-emerald-300 text-emerald-800'}`}>
+            {startSet ? '✓ Start Set' : '1. Start'}
+          </span>
+          <span className={`rounded-full px-2 py-0.5 ${endSet ? 'bg-emerald-600 text-white' : 'bg-white border border-emerald-300 text-emerald-800'}`}>
+            {endSet ? '✓ End Set' : '2. End'}
+          </span>
         </div>
       </div>
 
@@ -633,98 +681,139 @@ export const MachineControlSection: React.FC = () => {
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Manual Jogging & Servo Control */}
+        {/* Manual Setup First: Interactive Joystick + Servo Calibrator + Step Controls */}
         <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-bold text-slate-900">Manual CNC Jogging Panel</h2>
-            <span className="font-mono text-xs text-slate-600">
-              X:{telemetry.x.toFixed(1)} Y:{telemetry.y.toFixed(1)} Z:{telemetry.z.toFixed(1)}
-            </span>
-          </div>
-
-          {/* Step Increment Selector */}
-          <div>
-            <div className="text-[11px] font-semibold text-slate-500 mb-1.5">Step Increment (mm)</div>
-            <div className="grid grid-cols-6 gap-1.5">
-              {JOG_STEPS.map((st) => (
-                <button
-                  key={st}
-                  onClick={() => setJogStep(st)}
-                  className={`rounded-lg py-1.5 font-mono text-xs font-semibold border ${
-                    jogStep === st
-                      ? 'border-emerald-500 bg-emerald-50 text-emerald-700'
-                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
-                  }`}
-                >
-                  {st}
-                </button>
-              ))}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">1. Manual Setup &amp; Joystick</h2>
+              <div className="font-mono text-[11px] text-slate-500">
+                X:{telemetry.x.toFixed(1)} · Y:{telemetry.y.toFixed(1)} · Servo:{servoAngle}°
+              </div>
             </div>
-          </div>
-
-          {/* XY + Z Directional Pad */}
-          <div className="grid grid-cols-4 gap-3 items-center pt-1">
-            <div className="col-span-3 grid grid-cols-3 gap-2 max-w-[210px] mx-auto">
-              <div />
+            <div className="flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs font-semibold">
               <button
-                onClick={() => handleJog(0, jogStep, 0)}
-                className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
+                type="button"
+                onClick={() => setControlTab('joystick')}
+                className={`rounded-md px-2.5 py-1 ${controlTab === 'joystick' ? 'bg-emerald-600 text-white' : 'text-slate-600'}`}
               >
-                <ArrowUp className="h-4 w-4" />
-                <span>Y+</span>
-              </button>
-              <div />
-              <button
-                onClick={() => handleJog(-jogStep, 0, 0)}
-                className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
-              >
-                <ArrowLeft className="h-4 w-4" />
-                <span>X-</span>
+                Joystick
               </button>
               <button
-                onClick={handleHome}
-                title="Home (0,0)"
-                className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-white py-2.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50"
+                type="button"
+                onClick={() => setControlTab('dpad')}
+                className={`rounded-md px-2.5 py-1 ${controlTab === 'dpad' ? 'bg-emerald-600 text-white' : 'text-slate-600'}`}
               >
-                <Home className="h-4 w-4" />
-                <span>Home</span>
-              </button>
-              <button
-                onClick={() => handleJog(jogStep, 0, 0)}
-                className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
-              >
-                <ArrowRight className="h-4 w-4" />
-                <span>X+</span>
-              </button>
-              <div />
-              <button
-                onClick={() => handleJog(0, -jogStep, 0)}
-                className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
-              >
-                <ArrowDown className="h-4 w-4" />
-                <span>Y-</span>
-              </button>
-              <div />
-            </div>
-
-            <div className="flex flex-col gap-2">
-              <button
-                onClick={() => handleJog(0, 0, jogStep)}
-                className="rounded-xl border border-slate-300 bg-slate-50 py-3 text-xs font-bold hover:bg-sky-50"
-              >
-                Z UP
-              </button>
-              <button
-                onClick={() => handleJog(0, 0, -jogStep)}
-                className="rounded-xl border border-slate-300 bg-slate-50 py-3 text-xs font-bold hover:bg-sky-50"
-              >
-                Z DOWN
+                Step Buttons
               </button>
             </div>
           </div>
 
-          {/* Speed & Servo Pen Controls */}
-          <div className="grid grid-cols-2 gap-3 text-xs pt-2 border-t border-slate-100">
+          {controlTab === 'joystick' ? (
+            <JoystickControl
+              disabled={!telemetry.connected || telemetry.status === 'RUNNING'}
+              stepSizeMm={jogStep}
+              onStepSizeChange={setJogStep}
+              onJog={handleJog}
+              servoAngle={servoAngle}
+              penUpAngle={profile?.servo_pen_up_angle ?? 90}
+              penDownAngle={profile?.servo_pen_down_angle ?? 30}
+              onServoAngleChange={(ang) => {
+                setServoAngle(ang);
+                updateTelemetry({ servoAngle: ang });
+                if (telemetry.connected) {
+                  void sendRawCommand(profile?.controller === 'arduino_nano_custom' ? `PEN ANGLE ${ang}` : `M3 S${ang}`);
+                }
+              }}
+              onSavePenUp={(ang) => void handleSaveServoAngle('up', ang)}
+              onSavePenDown={(ang) => void handleSaveServoAngle('down', ang)}
+            />
+          ) : (
+            <>
+              {/* Step Increment Selector */}
+              <div>
+                <div className="text-[11px] font-semibold text-slate-500 mb-1.5">Step Increment (mm)</div>
+                <div className="grid grid-cols-6 gap-1.5">
+                  {JOG_STEPS.map((st) => (
+                    <button
+                      key={st}
+                      onClick={() => setJogStep(st)}
+                      className={`rounded-lg py-1.5 font-mono text-xs font-semibold border ${
+                        jogStep === st
+                          ? 'border-emerald-500 bg-emerald-50 text-emerald-700'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* XY + Z Directional Pad */}
+              <div className="grid grid-cols-4 gap-3 items-center pt-1">
+                <div className="col-span-3 grid grid-cols-3 gap-2 max-w-[210px] mx-auto">
+                  <div />
+                  <button
+                    onClick={() => handleJog(0, jogStep, 0)}
+                    className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
+                  >
+                    <ArrowUp className="h-4 w-4" />
+                    <span>Y+</span>
+                  </button>
+                  <div />
+                  <button
+                    onClick={() => handleJog(-jogStep, 0, 0)}
+                    className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
+                  >
+                    <ArrowLeft className="h-4 w-4" />
+                    <span>X-</span>
+                  </button>
+                  <button
+                    onClick={handleHome}
+                    title="Home (0,0)"
+                    className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-white py-2.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50"
+                  >
+                    <Home className="h-4 w-4" />
+                    <span>Home</span>
+                  </button>
+                  <button
+                    onClick={() => handleJog(jogStep, 0, 0)}
+                    className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
+                  >
+                    <ArrowRight className="h-4 w-4" />
+                    <span>X+</span>
+                  </button>
+                  <div />
+                  <button
+                    onClick={() => handleJog(0, -jogStep, 0)}
+                    className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-slate-50 py-2.5 text-xs font-bold hover:bg-emerald-50 hover:border-emerald-300"
+                  >
+                    <ArrowDown className="h-4 w-4" />
+                    <span>Y-</span>
+                  </button>
+                  <div />
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <button
+                    onClick={() => handleJog(0, 0, jogStep)}
+                    className="rounded-xl border border-slate-300 bg-slate-50 py-3 text-xs font-bold hover:bg-sky-50"
+                  >
+                    Z UP
+                  </button>
+                  <button
+                    onClick={() => handleJog(0, 0, -jogStep)}
+                    className="rounded-xl border border-slate-300 bg-slate-50 py-3 text-xs font-bold hover:bg-sky-50"
+                  >
+                    Z DOWN
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Speed & Pen Quick Buttons */}
+          <div className="text-xs pt-2 border-t border-slate-100 space-y-2.5">
             <div>
               <label className="font-semibold text-slate-700">Jog Speed ({jogSpeed} mm/min)</label>
               <input
@@ -737,43 +826,28 @@ export const MachineControlSection: React.FC = () => {
                 className="mt-1 w-full accent-emerald-600"
               />
             </div>
-            <div>
-              <label className="font-semibold text-slate-700">Servo Angle ({servoAngle}°)</label>
-              <input
-                type="range"
-                min={0}
-                max={180}
-                value={servoAngle}
-                onChange={(e) => {
-                  const a = Number(e.target.value);
-                  setServoAngle(a);
-                  sendRawCommand(profile?.controller === 'arduino_nano_custom' ? `PEN ANGLE ${a}` : `M3 S${a}`);
-                }}
-                className="mt-1 w-full accent-emerald-600"
-              />
-            </div>
-          </div>
 
-          <div className="flex flex-wrap gap-2 text-xs">
-            <button
-              onClick={() => handlePenToggle(false)}
-              className="flex-1 rounded-lg border border-slate-300 bg-white py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Pen UP
-            </button>
-            <button
-              onClick={() => handlePenToggle(true)}
-              className="flex-1 rounded-lg border border-emerald-600 bg-emerald-50 py-1.5 font-semibold text-emerald-700 hover:bg-emerald-100"
-            >
-              Pen DOWN
-            </button>
-            <button
-              onClick={handleSetOrigin}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              <Crosshair className="h-3.5 w-3.5" />
-              <span>Set Origin</span>
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={() => handlePenToggle(false)}
+                className="flex-1 rounded-lg border border-slate-300 bg-white py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Pen UP ({profile?.servo_pen_up_angle}°)
+              </button>
+              <button
+                onClick={() => handlePenToggle(true)}
+                className="flex-1 rounded-lg border border-emerald-600 bg-emerald-50 py-1.5 font-semibold text-emerald-700 hover:bg-emerald-100"
+              >
+                Pen DOWN ({profile?.servo_pen_down_angle}°)
+              </button>
+              <button
+                onClick={handleSetOrigin}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <Crosshair className="h-3.5 w-3.5" />
+                <span>Set 0,0</span>
+              </button>
+            </div>
           </div>
 
           {/* Manual Coordinate Entry */}
