@@ -9,7 +9,8 @@ from typing import Any, Dict, List
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from . import database as db
 from .analysis.analyzer import analyze_pcb, compute_geometry_bounds, normalize_to_origin
@@ -653,3 +654,24 @@ def api_download_source_file(project_id: str, file_id: str) -> Response:
         media_type=target.mime_type,
         headers={"Content-Disposition": f'attachment; filename="{target.file_name}"'},
     )
+
+
+# ---------- Static Frontend Serving (Production / Serverless fallback) ----------
+FRONTEND_DIST = BASE_DIR.parent / "frontend" / "dist"
+if FRONTEND_DIST.exists():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/")
+    def serve_spa_root() -> FileResponse:
+        return FileResponse(str(FRONTEND_DIST / "index.html"))
+
+    @app.get("/{full_path:path}")
+    def serve_spa_fallback(full_path: str) -> FileResponse:
+        if full_path.startswith("api/") or full_path.startswith("ws/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+        candidate = FRONTEND_DIST / full_path
+        if candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(FRONTEND_DIST / "index.html"))
