@@ -130,3 +130,9 @@ export function buildResetCommand(profile: MachineProfile): string {
 }
 
 export const sharedSerialClient = new WebSerialClient();
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', () => {
+    void sharedSerialClient.disconnect();
+  });
+}

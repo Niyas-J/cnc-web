@@ -1,6 +1,7 @@
 /**
  * Web Serial API Manager for direct browser-to-CNC controller communication.
- * Handles clean stream teardown, already-open port recovery, and Nano DTR reset timing.
+ * Uses direct Uint8Array reader/writer (no pipeTo) so stream locks release cleanly
+ * and ports never get wedged as "already open".
  */
 
 export interface SerialPortInfoLabel {
@@ -10,11 +11,10 @@ export interface SerialPortInfoLabel {
 
 export class WebSerialClient {
   private port: any = null;
-  private reader: ReadableStreamDefaultReader<string> | null = null;
-  private writer: WritableStreamDefaultWriter<string> | null = null;
-  private readablePipeDone: Promise<void> | null = null;
-  private writablePipeDone: Promise<void> | null = null;
-  private pipeAbort: AbortController | null = null;
+  private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private encoder = new TextEncoder();
+  private decoder = new TextDecoder();
   private reading = false;
   private lineBuffer = '';
   private pendingResolvers: Array<(line: string) => void> = [];
@@ -30,31 +30,51 @@ export class WebSerialClient {
     return Boolean(this.port && this.writer && this.reading);
   }
 
+  private async closeAnyStaleGrantedPorts(targetPort?: any): Promise<void> {
+    try {
+      const navSerial = (navigator as any).serial;
+      if (!navSerial?.getPorts) return;
+      const ports: any[] = await navSerial.getPorts();
+      for (const p of ports) {
+        if (targetPort && p !== targetPort) continue;
+        if (p.readable || p.writable) {
+          const unlocked = !p.readable?.locked && !p.writable?.locked;
+          if (unlocked) {
+            try {
+              await p.close();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   async connect(baudRate = 115200): Promise<SerialPortInfoLabel> {
     if (!WebSerialClient.isSupported()) {
       throw new Error('Web Serial API is not supported in this browser. Use Chrome or Edge over localhost/HTTPS.');
     }
 
-    // Always tear down any prior session in this tab before opening a new one
+    // Tear down any existing client connection cleanly first
     await this.disconnect();
 
     const navSerial = (navigator as any).serial;
     const selectedPort = await navSerial.requestPort();
 
-    // If the browser returned a SerialPort instance that is still open from an interrupted attempt,
-    // close it cleanly (if unlocked) or reuse its open streams safely.
-    if (selectedPort.readable || selectedPort.writable) {
-      const canClose = !selectedPort.readable?.locked && !selectedPort.writable?.locked;
-      if (canClose) {
-        try {
-          await selectedPort.close();
-        } catch {
-          // If close fails, we will attempt to attach or report clearly below
-        }
-      }
-    }
+    // If the browser returned a port still open from an earlier interrupted attempt, close it first
+    await this.closeAnyStaleGrantedPorts(selectedPort);
 
-    if (!selectedPort.readable && !selectedPort.writable) {
+    if (selectedPort.readable || selectedPort.writable) {
+      if (selectedPort.readable?.locked || selectedPort.writable?.locked) {
+        throw new Error(
+          'This serial port is still locked by an earlier session in this browser tab. Reload the tab once (Ctrl+R) and click Connect again.'
+        );
+      }
+      // Port is open and unlocked; attach directly without calling open()
+    } else {
       try {
         await selectedPort.open({ baudRate });
       } catch (err: any) {
@@ -62,40 +82,31 @@ export class WebSerialClient {
         if (msg.toLowerCase().includes('already open')) {
           if (selectedPort.readable?.locked || selectedPort.writable?.locked) {
             throw new Error(
-              'This serial port is locked by an earlier connection in this tab. Refresh the page once to release it.'
+              'This serial port is already open and locked in this tab. Reload the page (Ctrl+R) and reconnect.'
             );
           }
-          // Otherwise port is already open & unlocked — continue attaching streams below
+          // Otherwise port is already open and unlocked; proceed to acquire reader/writer
         } else if (msg.toLowerCase().includes('failed to open')) {
           throw new Error(
-            'Could not open COM port. Close Arduino IDE Serial Monitor or any other app using the port and retry.'
+            'Could not open COM port. Close Arduino IDE Serial Monitor or any other app using this port and retry.'
           );
         } else {
           throw err;
         }
       }
-    } else if (selectedPort.readable?.locked || selectedPort.writable?.locked) {
-      throw new Error(
-        'Selected serial port is already open and locked. Refresh the browser tab or unplug/replug USB and try again.'
-      );
+    }
+
+    if (!selectedPort.readable || !selectedPort.writable) {
+      throw new Error('Serial port opened without readable/writable streams. Replug USB and try again.');
     }
 
     this.port = selectedPort;
     this.lineBuffer = '';
     this.pendingResolvers = [];
+    this.decoder = new TextDecoder();
 
-    const abortController = new AbortController();
-    this.pipeAbort = abortController;
-
-    const textEncoder = new TextEncoderStream();
-    this.writablePipeDone = textEncoder.readable.pipeTo(this.port.writable).catch(() => {});
-    this.writer = textEncoder.writable.getWriter();
-
-    const textDecoder = new TextDecoderStream();
-    this.readablePipeDone = this.port.readable
-      .pipeTo(textDecoder.writable, { signal: abortController.signal })
-      .catch(() => {});
-    this.reader = textDecoder.readable.getReader();
+    this.writer = this.port.writable.getWriter();
+    this.reader = this.port.readable.getReader();
 
     this.reading = true;
     this.readLoop();
@@ -110,8 +121,8 @@ export class WebSerialClient {
       while (this.reading) {
         const { value, done } = await this.reader.read();
         if (done) break;
-        if (value) {
-          this.lineBuffer += value;
+        if (value && value.length > 0) {
+          this.lineBuffer += this.decoder.decode(value, { stream: true });
           let idx: number;
           while ((idx = this.lineBuffer.indexOf('\n')) >= 0) {
             const line = this.lineBuffer.slice(0, idx).replace(/\r/g, '').trim();
@@ -132,7 +143,7 @@ export class WebSerialClient {
     }
   }
 
-  async waitForBootOrLine(timeoutMs = 2200): Promise<string | null> {
+  async waitForBootOrLine(timeoutMs = 2000): Promise<string | null> {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         const idx = this.pendingResolvers.indexOf(onLine);
@@ -150,7 +161,8 @@ export class WebSerialClient {
 
   async sendCommand(cmd: string, waitAck = true, timeoutMs = 6000): Promise<string> {
     if (!this.writer) throw new Error('Serial port is not connected.');
-    await this.writer.write(`${cmd.trim()}\n`);
+    const payload = this.encoder.encode(`${cmd.trim()}\n`);
+    await this.writer.write(payload);
     if (!waitAck) return 'SENT';
 
     return new Promise((resolve, reject) => {
@@ -180,52 +192,38 @@ export class WebSerialClient {
     }
     this.pendingResolvers = [];
 
-    try {
-      this.pipeAbort?.abort();
-    } catch {
-      // ignore
-    }
-
-    try {
-      await this.reader?.cancel();
-    } catch {
-      // ignore
-    }
-    try {
-      this.reader?.releaseLock();
-    } catch {
-      // ignore
-    }
-
-    try {
-      await this.writer?.close();
-    } catch {
-      // ignore
-    }
-    try {
-      this.writer?.releaseLock();
-    } catch {
-      // ignore
-    }
-
-    await Promise.allSettled([
-      this.readablePipeDone || Promise.resolve(),
-      this.writablePipeDone || Promise.resolve(),
-    ]);
-
-    try {
-      if (this.port && (this.port.readable || this.port.writable)) {
-        await this.port.close();
+    if (this.reader) {
+      try {
+        await this.reader.cancel();
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
+      try {
+        this.reader.releaseLock();
+      } catch {
+        // ignore
+      }
+      this.reader = null;
     }
 
-    this.pipeAbort = null;
-    this.readablePipeDone = null;
-    this.writablePipeDone = null;
-    this.reader = null;
-    this.writer = null;
-    this.port = null;
+    if (this.writer) {
+      try {
+        this.writer.releaseLock();
+      } catch {
+        // ignore
+      }
+      this.writer = null;
+    }
+
+    if (this.port) {
+      try {
+        if (this.port.readable || this.port.writable) {
+          await this.port.close();
+        }
+      } catch {
+        // ignore
+      }
+      this.port = null;
+    }
   }
 }

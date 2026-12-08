@@ -192,17 +192,24 @@ export const MachineControlSection: React.FC = () => {
 
       // Arduino Nano resets on serial open (DTR pulse); wait briefly for boot banner before PING
       const bootMsg = await sharedSerialClient.waitForBootOrLine(1800);
-      const pingCmd = profile?.controller === 'arduino_nano_custom' ? 'PING' : '?';
-      addSerialLog('tx', pingCmd);
-      let resp = '';
-      try {
-        resp = await sharedSerialClient.sendCommand(pingCmd, true, 3500);
-      } catch {
-        // Retry once in case board finished booting just after first PING
+      let resp = bootMsg || '';
+      const bootConfirmed = Boolean(
+        bootMsg && (bootMsg.toUpperCase().includes('READY') || bootMsg.toUpperCase().includes('GRBL'))
+      );
+
+      if (!bootConfirmed) {
+        const pingCmd = profile?.controller === 'arduino_nano_custom' ? 'PING' : '?';
         addSerialLog('tx', pingCmd);
-        resp = await sharedSerialClient.sendCommand(pingCmd, true, 3500);
+        try {
+          resp = await sharedSerialClient.sendCommand(pingCmd, true, 3000);
+          addSerialLog('rx', resp);
+        } catch {
+          // Retry once in case board finished bootloader right after first PING
+          addSerialLog('tx', pingCmd);
+          resp = await sharedSerialClient.sendCommand(pingCmd, true, 3000);
+          addSerialLog('rx', resp);
+        }
       }
-      addSerialLog('rx', resp);
 
       updateTelemetry({
         connected: true,
@@ -211,7 +218,7 @@ export const MachineControlSection: React.FC = () => {
         currentOperation: bootMsg ? `Connected (${bootMsg})` : 'Connected via Web Serial',
         hardwareValidated: true,
       });
-      notify('success', 'CNC Controller Connected', `Handshake: ${resp}`);
+      notify('success', 'CNC Controller Connected', `Handshake: ${resp || 'OK'}`);
     } catch (err: any) {
       // Ensure port is never left dangling open if handshake failed
       await sharedSerialClient.disconnect();
