@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, Play, Route } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Play, Route, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
 import { api } from '../../services/api';
 import type { ToolpathMode, ToolType } from '../../types/pcb';
@@ -9,6 +9,70 @@ const MODES: Array<{ id: ToolpathMode; title: string; subtitle: string }> = [
   { id: 'isolation_routing', title: 'Mode B: Isolation Routing', subtitle: 'V-bit / Endmill Copper Clearance' },
   { id: 'pcb_drilling', title: 'Mode C: PCB Drilling', subtitle: 'Excellon / Hole Plunge Cycles' },
   { id: 'board_outline', title: 'Mode D: Board Outline', subtitle: 'Perimeter Cut / Border Draw' },
+];
+
+const PRESETS = [
+  {
+    id: 'fine-pen',
+    label: 'Fine Etch Pen (0.4 mm)',
+    desc: 'Best for Arduino Nano plotter & Sharpie/etch-resist markers',
+    patch: {
+      mode: 'pcb_drawing' as ToolpathMode,
+      tool_type: 'pen_marker' as ToolType,
+      tool_diameter: 0.4,
+      draw_speed: 600,
+      travel_speed: 1200,
+      safe_z: 5,
+      working_z: 0,
+      passes: 1,
+    },
+  },
+  {
+    id: 'thick-pen',
+    label: 'Wide Marker (0.8 mm)',
+    desc: 'Fast plotting for wider power traces & bold pads',
+    patch: {
+      mode: 'pcb_drawing' as ToolpathMode,
+      tool_type: 'pen_marker' as ToolType,
+      tool_diameter: 0.8,
+      draw_speed: 750,
+      travel_speed: 1400,
+      safe_z: 5,
+      working_z: 0,
+      passes: 1,
+    },
+  },
+  {
+    id: 'vbit-mill',
+    label: '30° V-Bit Milling (0.2 mm)',
+    desc: 'For GRBL/ESP32 CNC routers milling copper isolation',
+    patch: {
+      mode: 'isolation_routing' as ToolpathMode,
+      tool_type: 'v_bit_30' as ToolType,
+      tool_diameter: 0.2,
+      draw_speed: 350,
+      travel_speed: 1200,
+      safe_z: 4,
+      cutting_depth: 0.08,
+      step_over: 0.15,
+      passes: 2,
+    },
+  },
+  {
+    id: 'drill-08',
+    label: '0.8 mm Carbide Drill',
+    desc: 'Through-hole drilling from Excellon coordinates',
+    patch: {
+      mode: 'pcb_drilling' as ToolpathMode,
+      tool_type: 'drill_bit' as ToolType,
+      tool_diameter: 0.8,
+      draw_speed: 180,
+      travel_speed: 1200,
+      safe_z: 5,
+      cutting_depth: 1.8,
+      passes: 1,
+    },
+  },
 ];
 
 export const ToolpathGeneratorSection: React.FC = () => {
@@ -27,11 +91,11 @@ export const ToolpathGeneratorSection: React.FC = () => {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [generating, setGenerating] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   const profile =
     machineProfiles.find((p) => p.id === toolpathConfig.machine_profile_id) || machineProfiles[0];
 
-  // Sync mode defaults sensibly when user switches mode
   const switchMode = (mode: ToolpathMode) => {
     if (mode === 'pcb_drawing') {
       setToolpathConfig({ mode, tool_type: 'pen_marker', tool_diameter: 0.4, working_z: 0 });
@@ -44,7 +108,6 @@ export const ToolpathGeneratorSection: React.FC = () => {
     }
   };
 
-  // Draw Toolpath Preview
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -70,7 +133,6 @@ export const ToolpathGeneratorSection: React.FC = () => {
     const toX = (mx: number) => ox + mx * scale;
     const toY = (my: number) => oy - my * scale;
 
-    // Machine working area bed
     ctx.fillStyle = '#FFFFFF';
     ctx.strokeStyle = '#CBD5E1';
     ctx.lineWidth = 1.5;
@@ -81,7 +143,7 @@ export const ToolpathGeneratorSection: React.FC = () => {
       ctx.fillStyle = '#94A3B8';
       ctx.font = '12px Inter, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('Click "Generate Toolpath" to preview CNC movements inside machine bed', w / 2, h / 2);
+      ctx.fillText('Pick a preset on the left and click "Generate Paths" to preview', w / 2, h / 2);
       return;
     }
 
@@ -118,21 +180,36 @@ export const ToolpathGeneratorSection: React.FC = () => {
     return (
       <div className="max-w-3xl mx-auto rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
         <Route className="mx-auto h-10 w-10 text-slate-300" />
-        <h2 className="mt-3 text-base font-bold text-slate-900">No Active Project</h2>
-        <p className="mt-1 text-xs text-slate-500">Select or upload a PCB project before generating toolpaths.</p>
+        <h2 className="mt-3 text-base font-bold text-slate-900">No Active PCB Loaded</h2>
+        <p className="mt-1 text-xs text-slate-500">Upload a PCB file or load a sample first.</p>
+        <button
+          onClick={() => setActiveSection('upload')}
+          className="mt-4 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+        >
+          Upload PCB Files
+        </button>
       </div>
     );
   }
 
-  const handleGenerate = async () => {
+  const handleGenerate = async (autoOpenSimulator = false) => {
     setGenerating(true);
     try {
       const res = await api.generateToolpath(currentProject.id, toolpathConfig);
       setToolpathResult(res);
       if (res.valid) {
-        notify('success', 'Toolpath Generated', `${res.moves.length} moves (${res.cutting_distance_mm} mm cutting).`);
+        if (autoOpenSimulator) {
+          const gc = await api.generateGcode(res, toolpathConfig, 'mm', 'absolute');
+          setGcodeResult(gc);
+          const updated = await api.updateProject(currentProject.id, { last_gcode: gc.gcode });
+          setCurrentProjectData(updated);
+          setActiveSection('gcode');
+          notify('success', 'Toolpath & G-Code Ready', `${gc.line_count} lines ready for simulation.`);
+        } else {
+          notify('success', 'Toolpath Generated', `${res.moves.length} moves (${res.cutting_distance_mm} mm cutting).`);
+        }
       } else {
-        notify('warning', 'Toolpath Validation Warning', res.errors[0] || 'Check configuration warnings.');
+        notify('warning', 'Check Configuration', res.errors[0] || 'Check configuration warnings.');
       }
     } catch (err: any) {
       notify('error', 'Toolpath Generation Failed', err.message);
@@ -141,24 +218,33 @@ export const ToolpathGeneratorSection: React.FC = () => {
     }
   };
 
-  const handleGenerateGcode = async () => {
-    if (!toolpathResult) return;
-    try {
-      const gc = await api.generateGcode(toolpathResult, toolpathConfig, 'mm', 'absolute');
-      setGcodeResult(gc);
-      const updated = await api.updateProject(currentProject.id, { last_gcode: gc.gcode });
-      setCurrentProjectData(updated);
-      setActiveSection('gcode');
-      notify('success', 'G-Code Generated', `${gc.line_count} lines ready for simulation.`);
-    } catch (err: any) {
-      notify('error', 'G-Code Generation Error', err.message);
-    }
-  };
-
   const layers = currentProject.geometry?.layers || [];
 
   return (
     <div className="max-w-7xl mx-auto space-y-5">
+      {/* Quick Presets Row */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="flex items-center gap-2 text-xs font-bold text-slate-800 mb-2.5">
+          <Sparkles className="h-4 w-4 text-emerald-600" />
+          <span>Quick Presets (Recommended — fills safe defaults automatically)</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {PRESETS.map((pr) => (
+            <button
+              key={pr.id}
+              onClick={() => {
+                setToolpathConfig(pr.patch);
+                notify('info', `Applied Preset: ${pr.label}`);
+              }}
+              className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-left hover:border-emerald-400 hover:bg-emerald-50/40 transition-colors"
+            >
+              <div className="text-xs font-bold text-slate-900">{pr.label}</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">{pr.desc}</div>
+            </button>
+          ))}
+        </div>
+      </div>
+
       {/* Mode Selector Tabs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {MODES.map((m) => {
@@ -167,7 +253,7 @@ export const ToolpathGeneratorSection: React.FC = () => {
             <button
               key={m.id}
               onClick={() => switchMode(m.id)}
-              className={`rounded-2xl border p-4 text-left transition-all ${
+              className={`rounded-2xl border p-3.5 text-left transition-all ${
                 active
                   ? 'border-emerald-500 bg-emerald-50/70 ring-2 ring-emerald-100'
                   : 'border-slate-200 bg-white hover:border-slate-300'
@@ -183,11 +269,21 @@ export const ToolpathGeneratorSection: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Configuration Panel */}
         <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
-          <h2 className="text-sm font-bold text-slate-900">Manufacturing Parameters</h2>
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-slate-900">Essential Settings</h2>
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((s) => !s)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+            >
+              <SlidersHorizontal className="h-3 w-3" />
+              <span>{showAdvanced ? 'Hide Advanced' : 'Advanced Options'}</span>
+            </button>
+          </div>
 
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div className="col-span-2">
-              <label className="block font-semibold text-slate-700 mb-1">Machine Profile</label>
+              <label className="block font-semibold text-slate-700 mb-1">Target CNC Machine</label>
               <select
                 value={toolpathConfig.machine_profile_id}
                 onChange={(e) => setToolpathConfig({ machine_profile_id: e.target.value })}
@@ -217,7 +313,7 @@ export const ToolpathGeneratorSection: React.FC = () => {
             </div>
 
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">Tool Diameter (mm)</label>
+              <label className="block font-semibold text-slate-700 mb-1">Tip / Bit Width (mm)</label>
               <input
                 type="number"
                 step="0.05"
@@ -228,7 +324,7 @@ export const ToolpathGeneratorSection: React.FC = () => {
             </div>
 
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">Draw / Feed Speed (mm/min)</label>
+              <label className="block font-semibold text-slate-700 mb-1">Drawing / Cut Speed</label>
               <input
                 type="number"
                 value={toolpathConfig.draw_speed}
@@ -238,93 +334,92 @@ export const ToolpathGeneratorSection: React.FC = () => {
             </div>
 
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">Travel Speed (mm/min)</label>
-              <input
-                type="number"
-                value={toolpathConfig.travel_speed}
-                onChange={(e) => setToolpathConfig({ travel_speed: Number(e.target.value) })}
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
-              />
+              <label className="block font-semibold text-slate-700 mb-1">PCB Start Corner (X, Y mm)</label>
+              <div className="flex gap-1.5">
+                <input
+                  type="number"
+                  value={toolpathConfig.origin_x}
+                  onChange={(e) => setToolpathConfig({ origin_x: Number(e.target.value) })}
+                  className="w-1/2 rounded-lg border border-slate-300 px-2 py-1.5"
+                  title="Origin X (mm)"
+                />
+                <input
+                  type="number"
+                  value={toolpathConfig.origin_y}
+                  onChange={(e) => setToolpathConfig({ origin_y: Number(e.target.value) })}
+                  className="w-1/2 rounded-lg border border-slate-300 px-2 py-1.5"
+                  title="Origin Y (mm)"
+                />
+              </div>
             </div>
 
-            <div>
-              <label className="block font-semibold text-slate-700 mb-1">Safe Z Height (mm)</label>
-              <input
-                type="number"
-                step="0.5"
-                value={toolpathConfig.safe_z}
-                onChange={(e) => setToolpathConfig({ safe_z: Number(e.target.value) })}
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
-              />
-            </div>
-
-            <div>
-              <label className="block font-semibold text-slate-700 mb-1">
-                {toolpathConfig.mode === 'pcb_drawing' ? 'Working Z (mm)' : 'Cutting Depth (mm)'}
-              </label>
-              <input
-                type="number"
-                step="0.05"
-                value={toolpathConfig.mode === 'pcb_drawing' ? toolpathConfig.working_z : toolpathConfig.cutting_depth}
-                onChange={(e) =>
-                  toolpathConfig.mode === 'pcb_drawing'
-                    ? setToolpathConfig({ working_z: Number(e.target.value) })
-                    : setToolpathConfig({ cutting_depth: Number(e.target.value) })
-                }
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
-              />
-            </div>
-
-            {toolpathConfig.mode !== 'pcb_drawing' && (
+            {showAdvanced && (
               <>
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Step-over (mm)</label>
+                  <label className="block font-semibold text-slate-700 mb-1">Travel Speed (mm/min)</label>
+                  <input
+                    type="number"
+                    value={toolpathConfig.travel_speed}
+                    onChange={(e) => setToolpathConfig({ travel_speed: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Safe Z Height (mm)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={toolpathConfig.safe_z}
+                    onChange={(e) => setToolpathConfig({ safe_z: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {toolpathConfig.mode === 'pcb_drawing' ? 'Working Z (mm)' : 'Cutting Depth (mm)'}
+                  </label>
                   <input
                     type="number"
                     step="0.05"
-                    value={toolpathConfig.step_over}
-                    onChange={(e) => setToolpathConfig({ step_over: Number(e.target.value) })}
+                    value={toolpathConfig.mode === 'pcb_drawing' ? toolpathConfig.working_z : toolpathConfig.cutting_depth}
+                    onChange={(e) =>
+                      toolpathConfig.mode === 'pcb_drawing'
+                        ? setToolpathConfig({ working_z: Number(e.target.value) })
+                        : setToolpathConfig({ cutting_depth: Number(e.target.value) })
+                    }
                     className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
                   />
                 </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Number of Passes</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10}
-                    value={toolpathConfig.passes}
-                    onChange={(e) => setToolpathConfig({ passes: Number(e.target.value) })}
-                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
-                  />
-                </div>
+                {toolpathConfig.mode !== 'pcb_drawing' && (
+                  <>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Step-over (mm)</label>
+                      <input
+                        type="number"
+                        step="0.05"
+                        value={toolpathConfig.step_over}
+                        onChange={(e) => setToolpathConfig({ step_over: Number(e.target.value) })}
+                        className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Number of Passes</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={toolpathConfig.passes}
+                        onChange={(e) => setToolpathConfig({ passes: Number(e.target.value) })}
+                        className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+                  </>
+                )}
               </>
             )}
-
-            <div>
-              <label className="block font-semibold text-slate-700 mb-1">PCB Origin X (mm)</label>
-              <input
-                type="number"
-                step="1"
-                value={toolpathConfig.origin_x}
-                onChange={(e) => setToolpathConfig({ origin_x: Number(e.target.value) })}
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
-              />
-            </div>
-            <div>
-              <label className="block font-semibold text-slate-700 mb-1">PCB Origin Y (mm)</label>
-              <input
-                type="number"
-                step="1"
-                value={toolpathConfig.origin_y}
-                onChange={(e) => setToolpathConfig({ origin_y: Number(e.target.value) })}
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
-              />
-            </div>
           </div>
 
-          {/* Layer selection */}
-          {layers.length > 0 && (
+          {showAdvanced && layers.length > 0 && (
             <div className="text-xs">
               <div className="font-semibold text-slate-700 mb-1.5">Included Layers (empty = all visible)</div>
               <div className="flex flex-wrap gap-1.5">
@@ -354,23 +449,22 @@ export const ToolpathGeneratorSection: React.FC = () => {
             </div>
           )}
 
-          <div className="flex gap-2 pt-2">
+          <div className="flex flex-col sm:flex-row gap-2 pt-2">
             <button
-              onClick={handleGenerate}
+              onClick={() => handleGenerate(false)}
               disabled={generating}
-              className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
-              <Play className="h-4 w-4" />
-              <span>{generating ? 'Computing Paths...' : 'Generate Toolpath'}</span>
+              <Play className="h-3.5 w-3.5" />
+              <span>{generating ? 'Working...' : 'Preview Paths'}</span>
             </button>
-            {toolpathResult && toolpathResult.valid && (
-              <button
-                onClick={handleGenerateGcode}
-                className="rounded-xl border border-emerald-600 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
-              >
-                Convert to G-Code →
-              </button>
-            )}
+            <button
+              onClick={() => handleGenerate(true)}
+              disabled={generating}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              <span>Generate & Simulate →</span>
+            </button>
           </div>
         </div>
 

@@ -398,6 +398,14 @@ export const MachineControlSection: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto space-y-5">
+      {/* Beginner Quick-Guide Banner */}
+      <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-5 py-3.5 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <span className="font-bold">Quick Start Guide: </span>
+          <span>1. Pick your controller &amp; click <strong>Connect USB Serial</strong> (or <strong>Virtual Simulator</strong> to test) → 2. Jog to bottom-left corner of your board → 3. Click <strong>Set Origin</strong> → 4. Test <strong>Pen UP/DOWN</strong> → 5. Confirm safety checks &amp; Start!</span>
+        </div>
+      </div>
+
       {/* Connection & Profile Bar */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">

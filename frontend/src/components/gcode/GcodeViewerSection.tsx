@@ -379,79 +379,7 @@ export const GcodeViewerSection: React.FC = () => {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Left: G-Code Editor */}
-        <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm flex flex-col h-[520px]">
-          <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200">
-            <span className="text-xs font-bold text-slate-800">{lines.length} Lines</span>
-            <div className="relative flex-1 max-w-[210px]">
-              <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search G-code..."
-                className="w-full rounded-lg border border-slate-300 pl-7 pr-2 py-1 text-xs"
-              />
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-auto mt-2 font-mono text-[11px] leading-5 border border-slate-200 rounded-xl bg-slate-950 text-slate-100 p-2">
-            {lines.length === 0 ? (
-              <div className="text-slate-400 p-4 text-center">
-                No G-code loaded. Generate a toolpath first or paste G-code below.
-              </div>
-            ) : (
-              lines.map((ln, idx) => {
-                const lnum = idx + 1;
-                const match = searchQuery && ln.toLowerCase().includes(searchQuery.toLowerCase());
-                const hasErr = errorLineSet.has(lnum);
-                const isActive = activeSeg?.line === lnum;
-                const isComment = ln.trim().startsWith(';');
-                const isG0 = ln.trim().startsWith('G0');
-                const isG1 = ln.trim().startsWith('G1');
-                return (
-                  <div
-                    key={lnum}
-                    className={`flex gap-2 px-1.5 rounded ${
-                      hasErr
-                        ? 'bg-red-950 text-red-300'
-                        : isActive
-                        ? 'bg-amber-900/60 text-amber-200'
-                        : match
-                        ? 'bg-emerald-900/50'
-                        : ''
-                    }`}
-                  >
-                    <span className="w-8 shrink-0 text-right text-slate-500 select-none">{lnum}</span>
-                    <span
-                      className={
-                        isComment
-                          ? 'text-slate-400'
-                          : isG1
-                          ? 'text-emerald-400'
-                          : isG0
-                          ? 'text-sky-400'
-                          : 'text-amber-300'
-                      }
-                    >
-                      {ln}
-                    </span>
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          <textarea
-            value={gcodeText}
-            onChange={(e) => setGcodeText(e.target.value)}
-            placeholder="Edit raw G-code here..."
-            rows={3}
-            className="mt-2 w-full rounded-xl border border-slate-300 p-2 font-mono text-[11px] focus:border-emerald-500 focus:outline-none"
-          />
-        </div>
-
-        {/* Right: 2D & 3D Simulator */}
+        {/* Left (Primary): 2D & 3D Simulator */}
         <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
@@ -573,6 +501,78 @@ export const GcodeViewerSection: React.FC = () => {
               )}
             </div>
           )}
+        </div>
+
+        {/* Right (Secondary): G-Code Editor */}
+        <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm flex flex-col h-[520px]">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200">
+            <span className="text-xs font-bold text-slate-800">G-Code Output ({lines.length} Lines)</span>
+            <div className="relative flex-1 max-w-[200px]">
+              <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search lines..."
+                className="w-full rounded-lg border border-slate-300 pl-7 pr-2 py-1 text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-auto mt-2 font-mono text-[11px] leading-5 border border-slate-200 rounded-xl bg-slate-950 text-slate-100 p-2">
+            {lines.length === 0 ? (
+              <div className="text-slate-400 p-4 text-center">
+                No G-code loaded yet. Click "Generate &amp; Simulate" in Step 3 to create G-code automatically.
+              </div>
+            ) : (
+              lines.map((ln, idx) => {
+                const lnum = idx + 1;
+                const match = searchQuery && ln.toLowerCase().includes(searchQuery.toLowerCase());
+                const hasErr = errorLineSet.has(lnum);
+                const isActive = activeSeg?.line === lnum;
+                const isComment = ln.trim().startsWith(';');
+                const isG0 = ln.trim().startsWith('G0');
+                const isG1 = ln.trim().startsWith('G1');
+                return (
+                  <div
+                    key={lnum}
+                    className={`flex gap-2 px-1.5 rounded ${
+                      hasErr
+                        ? 'bg-red-950 text-red-300'
+                        : isActive
+                        ? 'bg-amber-900/60 text-amber-200'
+                        : match
+                        ? 'bg-emerald-900/50'
+                        : ''
+                    }`}
+                  >
+                    <span className="w-8 shrink-0 text-right text-slate-500 select-none">{lnum}</span>
+                    <span
+                      className={
+                        isComment
+                          ? 'text-slate-400'
+                          : isG1
+                          ? 'text-emerald-400'
+                          : isG0
+                          ? 'text-sky-400'
+                          : 'text-amber-300'
+                      }
+                    >
+                      {ln}
+                    </span>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <textarea
+            value={gcodeText}
+            onChange={(e) => setGcodeText(e.target.value)}
+            placeholder="Optional: edit or paste G-code here..."
+            rows={3}
+            className="mt-2 w-full rounded-xl border border-slate-300 p-2 font-mono text-[11px] focus:border-emerald-500 focus:outline-none"
+          />
         </div>
       </div>
     </div>

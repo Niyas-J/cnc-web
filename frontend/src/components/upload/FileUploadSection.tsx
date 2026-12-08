@@ -30,7 +30,16 @@ const ROLE_OPTIONS: Array<{ value: LayerRole; label: string }> = [
 ];
 
 export const FileUploadSection: React.FC = () => {
-  const { currentProject, createNewProject, setCurrentProjectData, setActiveSection, notify } = useStudioStore();
+  const {
+    currentProject,
+    createNewProject,
+    setCurrentProjectData,
+    setToolpathConfig,
+    setToolpathResult,
+    setGcodeResult,
+    setActiveSection,
+    notify,
+  } = useStudioStore();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
@@ -274,6 +283,72 @@ export const FileUploadSection: React.FC = () => {
       </div>
 
       {/* Classification Results Table */}
+      {files.length > 0 && currentProject && (
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs">
+            <div className="font-bold text-emerald-900 text-sm">
+              Ready! Detected {currentProject.layer_count} layer(s) ({currentProject.pcb_width.toFixed(1)} ×{' '}
+              {currentProject.pcb_height.toFixed(1)} mm)
+            </div>
+            <div className="text-emerald-800 mt-0.5">
+              Next step: Inspect the board report & preview, or jump straight to Pen Plot simulation.
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => setActiveSection('analysis')}
+              className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+            >
+              Step 2: Inspect & Verify →
+            </button>
+            <button
+              onClick={async () => {
+                try {
+                  setProcessing(true);
+                  const cfg = {
+                    mode: 'pcb_drawing' as const,
+                    machine_profile_id: currentProject.machine_profile_id || 'arduino-nano-pen',
+                    included_layers: [],
+                    tool_diameter: 0.4,
+                    tool_type: 'pen_marker' as const,
+                    draw_speed: 600,
+                    travel_speed: 1200,
+                    safe_z: 5.0,
+                    working_z: 0.0,
+                    step_over: 0.2,
+                    cutting_depth: 0.1,
+                    passes: 1,
+                    origin_x: 5.0,
+                    origin_y: 5.0,
+                    target_width: null,
+                    target_height: null,
+                    fill_pads: true,
+                    outline_tabs: false,
+                    z_control_mode: 'servo' as const,
+                    servo_up_angle: 90,
+                    servo_down_angle: 30,
+                  };
+                  setToolpathConfig(cfg);
+                  const tp = await api.generateToolpath(currentProject.id, cfg);
+                  setToolpathResult(tp);
+                  const gc = await api.generateGcode(tp, cfg, 'mm', 'absolute');
+                  setGcodeResult(gc);
+                  setActiveSection('gcode');
+                  notify('success', 'Express Pen Plot Ready', 'Generated toolpaths and G-code for simulation.');
+                } catch (err: any) {
+                  notify('error', 'Express conversion failed', err.message);
+                } finally {
+                  setProcessing(false);
+                }
+              }}
+              className="rounded-xl border border-emerald-600 bg-white px-4 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50"
+            >
+              Express Pen Plot →
+            </button>
+          </div>
+        </div>
+      )}
+
       {files.length > 0 && (
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
