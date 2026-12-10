@@ -24,6 +24,8 @@ import {
   buildJogCommand,
   buildResetCommand,
   buildSetOriginCommand,
+  buildTeachingAxisCommands,
+  parseTeachingStatusLines,
   sharedSerialClient,
   translateGcodeLineForController,
   validateHardwareCombination,
@@ -76,10 +78,11 @@ export const MachineControlSection: React.FC = () => {
 
   // Start -> End Bounds (supports mm OR raw motor steps including negative & inverted axes)
   const [coordMode, setCoordMode] = useState<'mm' | 'steps'>('mm');
-  const [startBoundX, setStartBoundX] = useState('0');
-  const [startBoundY, setStartBoundY] = useState('0');
-  const [endBoundX, setEndBoundX] = useState('150');
-  const [endBoundY, setEndBoundY] = useState('150');
+  const [startBoundX, setStartBoundX] = useState('21000');
+  const [startBoundY, setStartBoundY] = useState('-20000');
+  const [endBoundX, setEndBoundX] = useState('0');
+  const [endBoundY, setEndBoundY] = useState('0');
+  const curStepRef = useRef({ x: 0, y: 0 });
 
   // Motor torque & load-sense auto-return state
   const [stepsPerMm, setStepsPerMm] = useState('130');
@@ -121,6 +124,9 @@ export const MachineControlSection: React.FC = () => {
       setServoAngle(profile.servo_pen_up_angle);
       setEndPointX(String(profile.work_area_x));
       setEndPointY(String(profile.work_area_y));
+      if (profile.controller === 'arduino_nano_teaching') {
+        setCoordMode('steps');
+      }
     }
   }, [profile?.id, profile?.work_area_x, profile?.work_area_y]);
 
@@ -209,6 +215,42 @@ export const MachineControlSection: React.FC = () => {
     ctx.stroke();
   }, [profile, telemetry.x, telemetry.y, telemetry.penDown, currentProject, toolpathConfig.origin_x, toolpathConfig.origin_y]);
 
+  const syncTeachingStatusFromSerial = async () => {
+    addSerialLog('tx', 'STATUS');
+    const lines = await sharedSerialClient.sendAndCollectLines('STATUS', 450, 3000);
+    const parsed = parseTeachingStatusLines(lines);
+    if (typeof parsed.curX === 'number') curStepRef.current.x = parsed.curX;
+    if (typeof parsed.curY === 'number') curStepRef.current.y = parsed.curY;
+    if (typeof parsed.startX === 'number') setStartBoundX(String(parsed.startX));
+    if (typeof parsed.startY === 'number') setStartBoundY(String(parsed.startY));
+    if (typeof parsed.endX === 'number') setEndBoundX(String(parsed.endX));
+    if (typeof parsed.endY === 'number') setEndBoundY(String(parsed.endY));
+
+    const sx0 = parsed.startX ?? (parseInt(startBoundX, 10) || 0);
+    const sy0 = parsed.startY ?? (parseInt(startBoundY, 10) || 0);
+    const sx1 = parsed.endX ?? (parseInt(endBoundX, 10) || 0);
+    const sy1 = parsed.endY ?? (parseInt(endBoundY, 10) || 0);
+    const spm = parseFloat(stepsPerMm) || 130;
+
+    if (sx0 !== sx1 || sy0 !== sy1) {
+      setCoordMode('steps');
+      setStartSet(true);
+      setEndSet(true);
+      const spanX = Math.max(10, Math.round(Math.abs(sx1 - sx0) / spm));
+      const spanY = Math.max(10, Math.round(Math.abs(sy1 - sy0) / spm));
+      if (profile && (profile.work_area_x !== spanX || profile.work_area_y !== spanY)) {
+        const updatedProfile = { ...profile, work_area_x: spanX, work_area_y: spanY };
+        await api.saveMachineProfile(updatedProfile).catch(() => {});
+        const profiles = await api.listMachineProfiles().catch(() => machineProfiles);
+        useStudioStore.setState({ machineProfiles: profiles });
+      }
+      const rx = sx1 - sx0 !== 0 ? ((curStepRef.current.x - sx0) / (sx1 - sx0)) * spanX : 0;
+      const ry = sy1 - sy0 !== 0 ? ((curStepRef.current.y - sy0) / (sy1 - sy0)) * spanY : 0;
+      updateTelemetry({ x: Number(rx.toFixed(2)), y: Number(ry.toFixed(2)), calibrated: true });
+    }
+    return parsed;
+  };
+
   const handleConnectWebSerial = async () => {
     if (connecting) return;
     if (!hwCheck.compatible) {
@@ -230,14 +272,22 @@ export const MachineControlSection: React.FC = () => {
         notify('error', 'Controller Disconnected', 'Job halted safely. Do not auto-resume without re-homing.');
       };
 
-      // Arduino Nano resets on serial open (DTR pulse); wait briefly for boot banner
-      const bootMsg = await sharedSerialClient.waitForBootOrLine(1600);
-      let resp = bootMsg || '';
-      let pingOk = Boolean(
-        bootMsg && (bootMsg.toUpperCase().includes('READY') || bootMsg.toUpperCase().includes('GRBL'))
-      );
+      // Arduino Nano resets on serial open (DTR pulse); collect boot banner lines
+      const bootLines = await sharedSerialClient.sendAndCollectLines('', 500, 2200).catch(() => [] as string[]);
+      const bootJoined = bootLines.join(' ').toUpperCase();
+      let resp = bootLines[0] || '';
+      let pingOk =
+        bootJoined.includes('READY') ||
+        bootJoined.includes('GRBL') ||
+        bootJoined.includes('CNC TEACHING SYSTEM');
 
-      if (!pingOk) {
+      if (profile?.controller === 'arduino_nano_teaching' || bootJoined.includes('CNC TEACHING')) {
+        const st = await syncTeachingStatusFromSerial();
+        if (typeof st.curX === 'number' || typeof st.startX === 'number') {
+          pingOk = true;
+          resp = `START(${st.startX ?? 0},${st.startY ?? 0}) END(${st.endX ?? 0},${st.endY ?? 0})`;
+        }
+      } else if (!pingOk) {
         const pingCmd = profile?.controller === 'arduino_nano_custom' ? 'PING' : '?';
         addSerialLog('tx', pingCmd);
         try {
@@ -245,7 +295,6 @@ export const MachineControlSection: React.FC = () => {
           addSerialLog('rx', resp);
           pingOk = Boolean(resp && !resp.startsWith('ERR'));
         } catch {
-          // Do NOT drop USB connection! Keep USB port open so user can inspect serial output or dump firmware.
           pingOk = false;
         }
       }
@@ -255,7 +304,7 @@ export const MachineControlSection: React.FC = () => {
         setShowDumpGuide(true);
         addSerialLog(
           'sys',
-          'USB port opened, but controller did not reply to PING. Keeping port open in Raw Serial mode — check baud rate or upload cnc_pcb_nano.ino.'
+          'USB port opened, but controller did not reply. Keeping port open in Raw Serial mode — check baud rate (9600 vs 115200) or upload firmware.'
         );
       }
 
@@ -264,20 +313,18 @@ export const MachineControlSection: React.FC = () => {
         connectionMode: 'web_serial',
         status: 'IDLE',
         currentOperation: pingOk
-          ? bootMsg
-            ? `Connected (${bootMsg})`
-            : 'Connected via Web Serial'
-          : 'USB Open (No PING reply — check baud or flash firmware)',
+          ? `Connected (${resp || 'Ready'})`
+          : 'USB Open (Check baud 9600/115200 or upload firmware)',
         hardwareValidated: pingOk,
       });
 
       if (pingOk) {
-        notify('success', 'CNC Controller Connected', `Handshake: ${resp || 'OK'}`);
+        notify('success', 'Arduino Nano Connected!', `EEPROM/Handshake: ${resp || 'OK'}`);
       } else {
         notify(
           'warning',
-          'USB Connected (Firmware Not Detected)',
-          'Port is open! Check baud rate (115200 / 9600) or dump cnc_pcb_nano.ino to Arduino Nano.'
+          'USB Port Opened (No Handshake Yet)',
+          'If using your Teaching sketch, select "Arduino Nano Teaching Plotter (9600)" or check baud rate.'
         );
       }
     } catch (err: any) {
@@ -451,15 +498,15 @@ export const MachineControlSection: React.FC = () => {
     telemetry.progressPercent,
   ]);
 
-  const sendRawCommand = async (cmd: string) => {
+  const sendRawCommand = async (cmd: string, customTimeoutMs = 12000) => {
     if (!telemetry.connected) {
-      notify('warning', 'Machine not connected', 'Connect via Web Serial or Virtual CNC Simulator first.');
+      notify('warning', 'Machine not connected', 'Connect via Web Serial, Bridge, Firebase, or Virtual Sim first.');
       return;
     }
     addSerialLog('tx', cmd);
     if (telemetry.connectionMode === 'web_serial') {
       try {
-        const resp = await sharedSerialClient.sendCommand(cmd, true, 12000);
+        const resp = await sharedSerialClient.sendCommand(cmd, true, customTimeoutMs);
         addSerialLog('rx', resp);
         if (resp.startsWith('WARN LOAD_RETURN')) {
           updateTelemetry({
@@ -481,7 +528,7 @@ export const MachineControlSection: React.FC = () => {
       }
     } else if (telemetry.connectionMode === 'local_bridge') {
       try {
-        const resp = await sharedBridgeClient.sendCommand(cmd, 12000);
+        const resp = await sharedBridgeClient.sendCommand(cmd, customTimeoutMs);
         addSerialLog('rx', resp);
       } catch (err: any) {
         addSerialLog('sys', `Bridge error: ${err.message}`);
@@ -509,7 +556,29 @@ export const MachineControlSection: React.FC = () => {
       notify('error', 'E-STOP Active', 'Reset machine before jogging.');
       return;
     }
-    // Allow jogging beyond current End Point so user can physically discover End X/Y, but keep >= 0 unless fine tuning
+    if (profile.controller === 'arduino_nano_teaching') {
+      if (dz !== 0) {
+        await sendRawCommand(dz > 0 ? 'UP' : 'DOWN');
+        updateTelemetry({ penDown: dz < 0, z: dz > 0 ? toolpathConfig.safe_z : 0 });
+        return;
+      }
+      const spm = parseFloat(stepsPerMm) || 130;
+      const sx = Math.round(dx * spm);
+      const sy = Math.round(dy * spm);
+      const cmds = buildTeachingAxisCommands(sx, sy, false);
+      for (const c of cmds) {
+        const stepCount = Math.abs(parseInt(c.slice(1), 10) || 0);
+        await sendRawCommand(c, Math.max(8000, stepCount * 2 + 4000));
+      }
+      curStepRef.current.x += sx;
+      curStepRef.current.y += sy;
+      const nx = Math.max(0, telemetry.x + dx);
+      const ny = Math.max(0, telemetry.y + dy);
+      updateTelemetry({ x: Number(nx.toFixed(2)), y: Number(ny.toFixed(2)) });
+      return;
+    }
+
+    // Allow jogging beyond current End Point so user can physically discover End X/Y
     const nx = Math.max(0, telemetry.x + dx);
     const ny = Math.max(0, telemetry.y + dy);
     const nz = Math.max(-10, Math.min(profile.work_area_z, telemetry.z + dz));
@@ -581,6 +650,37 @@ export const MachineControlSection: React.FC = () => {
     setTracingBoundary(true);
     try {
       await handlePenToggle(false);
+      if (profile.controller === 'arduino_nano_teaching') {
+        const sx0 = parseInt(startBoundX, 10) || 0;
+        const sy0 = parseInt(startBoundY, 10) || 0;
+        const sx1 = parseInt(endBoundX, 10) || 0;
+        const sy1 = parseInt(endBoundY, 10) || 0;
+        const corners = [
+          [sx0, sy0],
+          [sx1, sy0],
+          [sx1, sy1],
+          [sx0, sy1],
+          [sx0, sy0],
+        ];
+        for (const [cx, cy] of corners) {
+          const cmds = buildTeachingAxisCommands(cx - curStepRef.current.x, cy - curStepRef.current.y, false);
+          for (const c of cmds) {
+            const sc = Math.abs(parseInt(c.slice(1), 10) || 0);
+            await sendRawCommand(c, Math.max(10000, sc * 2 + 5000));
+          }
+          curStepRef.current.x = cx;
+          curStepRef.current.y = cy;
+          const sRatioX = (cx - sx0) / (sx1 - sx0 || 1);
+          const sRatioY = (cy - sy0) / (sy1 - sy0 || 1);
+          updateTelemetry({
+            x: Number((sRatioX * profile.work_area_x).toFixed(2)),
+            y: Number((sRatioY * profile.work_area_y).toFixed(2)),
+          });
+        }
+        notify('success', 'Teaching Step Boundary Traced (Pen UP)', `Traced (${sx0},${sy0}) → (${sx1},${sy1}) steps.`);
+        return;
+      }
+
       if (coordMode === 'steps' && profile.controller === 'arduino_nano_custom') {
         const sx0 = parseInt(startBoundX, 10) || 0;
         const sy0 = parseInt(startBoundY, 10) || 0;
@@ -645,7 +745,11 @@ export const MachineControlSection: React.FC = () => {
     if (!profile) return;
     const ang = down ? profile.servo_pen_down_angle : profile.servo_pen_up_angle;
     const cmd =
-      profile.controller === 'arduino_nano_custom'
+      profile.controller === 'arduino_nano_teaching'
+        ? down
+          ? 'DOWN'
+          : 'UP'
+        : profile.controller === 'arduino_nano_custom'
         ? down
           ? 'PEN DOWN'
           : 'PEN UP'
@@ -657,6 +761,16 @@ export const MachineControlSection: React.FC = () => {
 
   const handleSetOrigin = async () => {
     if (!profile) return;
+    if (profile.controller === 'arduino_nano_teaching') {
+      await sendRawCommand('START');
+      if (telemetry.connectionMode === 'web_serial') {
+        await syncTeachingStatusFromSerial().catch(() => {});
+      }
+      setStartSet(true);
+      updateTelemetry({ x: 0, y: 0, calibrated: true });
+      notify('success', 'Saved START to EEPROM', `Stored (${curStepRef.current.x}, ${curStepRef.current.y}) as START.`);
+      return;
+    }
     await sendRawCommand(buildSetOriginCommand(profile));
     setStartSet(true);
     updateTelemetry({ x: 0, y: 0, calibrated: true });
@@ -694,6 +808,15 @@ export const MachineControlSection: React.FC = () => {
 
   const handleHome = async () => {
     if (!profile) return;
+    if (profile.controller === 'arduino_nano_teaching') {
+      await sendRawCommand('GSTART', 50000);
+      if (telemetry.connectionMode === 'web_serial') {
+        await syncTeachingStatusFromSerial().catch(() => {});
+      }
+      updateTelemetry({ x: 0, y: 0, z: toolpathConfig.safe_z, penDown: false, calibrated: true });
+      notify('success', 'Moved to Saved START (GSTART)');
+      return;
+    }
     await sendRawCommand(buildHomeCommand(profile));
     updateTelemetry({ x: 0, y: 0, z: toolpathConfig.safe_z, penDown: false, calibrated: true });
     notify('success', 'Machine Homed');
@@ -769,9 +892,9 @@ export const MachineControlSection: React.FC = () => {
       }
 
       const cmds = translateGcodeLineForController(rawLines[i], profile, state);
+      const expandedCmds: Array<{ cmd: string; timeoutMs: number }> = [];
       for (const rawCmd of cmds) {
-        let cmd = rawCmd;
-        if (coordMode === 'steps' && profile.controller === 'arduino_nano_custom' && rawCmd.startsWith('MOVE ')) {
+        if (profile.controller === 'arduino_nano_teaching' && rawCmd.startsWith('MOVE ')) {
           const mx = state.curX;
           const my = state.curY;
           const sx0 = parseInt(startBoundX, 10) || 0;
@@ -782,15 +905,40 @@ export const MachineControlSection: React.FC = () => {
           const spanMmY = Math.max(1, profile.work_area_y);
           const targetStepX = Math.round(sx0 + (mx / spanMmX) * (sx1 - sx0));
           const targetStepY = Math.round(sy0 + (my / spanMmY) * (sy1 - sy0));
-          cmd = `STEPMOVE X${targetStepX} Y${targetStepY} D${minStepDelayUs}`;
+          const dxS = targetStepX - curStepRef.current.x;
+          const dyS = targetStepY - curStepRef.current.y;
+          const pieces = buildTeachingAxisCommands(dxS, dyS, true);
+          for (const pc of pieces) {
+            const sc = Math.abs(parseInt(pc.slice(1), 10) || 0);
+            expandedCmds.push({ cmd: pc, timeoutMs: Math.max(8000, sc * 2 + 4000) });
+          }
+          curStepRef.current.x = targetStepX;
+          curStepRef.current.y = targetStepY;
+        } else if (coordMode === 'steps' && profile.controller === 'arduino_nano_custom' && rawCmd.startsWith('MOVE ')) {
+          const mx = state.curX;
+          const my = state.curY;
+          const sx0 = parseInt(startBoundX, 10) || 0;
+          const sy0 = parseInt(startBoundY, 10) || 0;
+          const sx1 = parseInt(endBoundX, 10) || 0;
+          const sy1 = parseInt(endBoundY, 10) || 0;
+          const spanMmX = Math.max(1, profile.work_area_x);
+          const spanMmY = Math.max(1, profile.work_area_y);
+          const targetStepX = Math.round(sx0 + (mx / spanMmX) * (sx1 - sx0));
+          const targetStepY = Math.round(sy0 + (my / spanMmY) * (sy1 - sy0));
+          expandedCmds.push({ cmd: `STEPMOVE X${targetStepX} Y${targetStepY} D${minStepDelayUs}`, timeoutMs: 25000 });
+        } else {
+          expandedCmds.push({ cmd: rawCmd, timeoutMs: 12000 });
         }
+      }
+
+      for (const { cmd, timeoutMs } of expandedCmds) {
         addSerialLog('tx', cmd);
         if (telemetry.connectionMode === 'web_serial' || telemetry.connectionMode === 'local_bridge') {
           try {
             const ack =
               telemetry.connectionMode === 'web_serial'
-                ? await sharedSerialClient.sendCommand(cmd, true, 12000)
-                : await sharedBridgeClient.sendCommand(cmd, 12000);
+                ? await sharedSerialClient.sendCommand(cmd, true, timeoutMs)
+                : await sharedBridgeClient.sendCommand(cmd, timeoutMs);
             addSerialLog('rx', ack);
             if (ack.startsWith('WARN LOAD_RETURN')) {
               jobAbortRef.current = true;
@@ -1555,22 +1703,31 @@ export const MachineControlSection: React.FC = () => {
                       {(parseInt(endBoundY, 10) || 0) - (parseInt(startBoundY, 10) || 0)} steps
                       {(parseInt(endBoundY, 10) || 0) < (parseInt(startBoundY, 10) || 0) ? ' (Y Inverted)' : ''}
                     </span>
-                    <div className="flex gap-1.5">
+                    <div className="flex flex-wrap gap-1.5">
+                      {profile?.controller === 'arduino_nano_teaching' && telemetry.connectionMode === 'web_serial' && (
+                        <button
+                          type="button"
+                          onClick={() => void syncTeachingStatusFromSerial()}
+                          className="rounded-lg border border-emerald-600 bg-emerald-50 px-2 py-1 font-semibold text-emerald-700 hover:bg-emerald-100"
+                        >
+                          Read Nano EEPROM (STATUS)
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
-                          setStartBoundX('-50');
-                          setStartBoundY('19750');
-                          setEndBoundX('21950');
-                          setEndBoundY('-450');
+                          setStartBoundX('21000');
+                          setStartBoundY('-20000');
+                          setEndBoundX('0');
+                          setEndBoundY('0');
                           const spm = parseFloat(stepsPerMm) || 130;
-                          void handleSaveEndPoint(Math.round(22000 / spm), Math.round(20200 / spm));
+                          void handleSaveEndPoint(Math.round(21000 / spm), Math.round(20000 / spm));
                           setStartSet(true);
                           setEndSet(true);
                         }}
                         className="rounded-lg border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-700 hover:bg-slate-100"
                       >
-                        Load (-50,19750)→(21950,-450)
+                        Load (21000,-20000)→(0,0)
                       </button>
                       <button
                         type="button"
@@ -1582,7 +1739,7 @@ export const MachineControlSection: React.FC = () => {
                           const spm = parseFloat(stepsPerMm) || 130;
                           const wMm = Math.max(10, Math.abs(sx1 - sx0) / spm);
                           const hMm = Math.max(10, Math.abs(sy1 - sy0) / spm);
-                          if (telemetry.connected) {
+                          if (telemetry.connected && profile?.controller === 'arduino_nano_custom') {
                             await sendRawCommand(`SET_STEP_POS X${sx0} Y${sy0}`);
                           }
                           await handleSaveEndPoint(wMm, hMm);
@@ -1591,7 +1748,7 @@ export const MachineControlSection: React.FC = () => {
                         }}
                         className="rounded-lg bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700"
                       >
-                        Sync Step Bounds to Nano
+                        Apply Step Bounds
                       </button>
                     </div>
                   </div>
@@ -1648,14 +1805,32 @@ export const MachineControlSection: React.FC = () => {
                     Save
                   </button>
                   <button
-                    onClick={() => handleSaveEndPoint(telemetry.x, telemetry.y)}
+                    onClick={async () => {
+                      if (profile?.controller === 'arduino_nano_teaching') {
+                        await sendRawCommand('END');
+                        if (telemetry.connectionMode === 'web_serial') {
+                          await syncTeachingStatusFromSerial().catch(() => {});
+                        }
+                        setEndSet(true);
+                        notify('success', 'Saved END to EEPROM');
+                        return;
+                      }
+                      void handleSaveEndPoint(telemetry.x, telemetry.y);
+                    }}
                     className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
                   >
-                    Use Current Pos
+                    {profile?.controller === 'arduino_nano_teaching' ? 'Save END (EEPROM)' : 'Use Current Pos'}
                   </button>
                   <button
                     onClick={async () => {
                       if (!profile) return;
+                      if (profile.controller === 'arduino_nano_teaching') {
+                        await sendRawCommand('GEND', 50000);
+                        if (telemetry.connectionMode === 'web_serial') {
+                          await syncTeachingStatusFromSerial().catch(() => {});
+                        }
+                        return;
+                      }
                       await handlePenToggle(false);
                       const cmd =
                         profile.controller === 'arduino_nano_custom'

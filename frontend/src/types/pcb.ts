@@ -219,7 +219,7 @@ export interface GCodeResult {
 export interface MachineProfile {
   id: string;
   name: string;
-  controller: 'arduino_nano_custom' | 'grbl' | 'esp32_fluidnc';
+  controller: 'arduino_nano_custom' | 'arduino_nano_teaching' | 'grbl' | 'esp32_fluidnc';
   firmware_type: string;
   baud_rate: number;
   work_area_x: number;

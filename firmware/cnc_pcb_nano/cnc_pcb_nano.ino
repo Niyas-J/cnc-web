@@ -30,6 +30,7 @@
  */
 
 #include <Servo.h>
+#include <EEPROM.h>
 
 // Uncomment ONE driver mode:
 #define MODE_ULN2003
@@ -37,10 +38,10 @@
 
 #ifdef MODE_ULN2003
   const int X_PINS[4] = {2, 3, 4, 5};
-  const int Y_PINS[4] = {6, 7, 8, 9};
+  const int Y_PINS[4] = {6, 7, 8, 10};
   float stepsPerMm = 130.0;
-  unsigned long minStepDelayUs = 1800; // Safe high-torque floor for 28BYJ-48 + ULN2003
-  const unsigned long RAMP_START_DELAY_US = 3400;
+  unsigned long minStepDelayUs = 1400; // Smooth high-torque floor for 28BYJ-48 + ULN2003
+  const unsigned long RAMP_START_DELAY_US = 2800;
 #else
   const int X_STEP_PIN = 2;
   const int X_DIR_PIN  = 5;
@@ -52,7 +53,7 @@
   const unsigned long RAMP_START_DELAY_US = 1400;
 #endif
 
-const int SERVO_PIN = 10;
+const int SERVO_PIN = 9;
 const int X_LIMIT_PIN = 11;
 const int Y_LIMIT_PIN = 12;
 const int X_LOAD_PIN = A0;
@@ -61,7 +62,7 @@ const int Y_LOAD_PIN = A1;
 Servo penServo;
 
 int penUpAngle = 90;
-int penDownAngle = 40;
+int penDownAngle = 20;
 int currentServoAngle = 90;
 
 float curX = 0.0;
@@ -70,6 +71,16 @@ long stepPosX = 0;
 long stepPosY = 0;
 long returnStepX = 0;
 long returnStepY = 0;
+
+struct SavedEepromBounds {
+  unsigned long magic;
+  long startX;
+  long startY;
+  long endX;
+  long endY;
+};
+const unsigned long EEPROM_MAGIC = 12345678UL;
+SavedEepromBounds savedBounds = { EEPROM_MAGIC, 0, 0, 0, 0 };
 
 float maxXMm = 400.0;
 float maxYMm = 400.0;
@@ -320,7 +331,57 @@ void handleCommand(String cmd) {
     currentServoAngle = penUpAngle;
     if (autoReleaseIdle) releaseMotors();
     Serial.println("OK RESET");
+  } else if (cmd == "START") {
+    savedBounds.magic = EEPROM_MAGIC;
+    savedBounds.startX = stepPosX;
+    savedBounds.startY = stepPosY;
+    EEPROM.put(0, savedBounds);
+    returnStepX = stepPosX;
+    returnStepY = stepPosY;
+    Serial.println("START POINT SAVED.");
+  } else if (cmd == "END") {
+    savedBounds.magic = EEPROM_MAGIC;
+    savedBounds.endX = stepPosX;
+    savedBounds.endY = stepPosY;
+    EEPROM.put(0, savedBounds);
+    Serial.println("END POINT SAVED.");
+  } else if (cmd == "GSTART") {
+    penServo.write(penUpAngle);
+    currentServoAngle = penUpAngle;
+    moveSteps(savedBounds.startX, savedBounds.startY, minStepDelayUs);
+    Serial.println("START POINT REACHED.");
+  } else if (cmd == "GEND") {
+    penServo.write(penUpAngle);
+    currentServoAngle = penUpAngle;
+    moveSteps(savedBounds.endX, savedBounds.endY, minStepDelayUs);
+    Serial.println("END POINT REACHED.");
+  } else if (cmd == "UP") {
+    penServo.write(penUpAngle);
+    currentServoAngle = penUpAngle;
+    delay(120);
+    Serial.println("Pen UP");
+  } else if (cmd == "DOWN") {
+    if (eStopActive) { Serial.println("ERR ESTOP_ACTIVE"); return; }
+    penServo.write(penDownAngle);
+    currentServoAngle = penDownAngle;
+    delay(120);
+    Serial.println("Pen DOWN");
+  } else if (cmd.startsWith("X+") || cmd.startsWith("X-")) {
+    long steps = cmd.substring(1).toInt();
+    moveSteps(stepPosX + steps, stepPosY, minStepDelayUs);
+  } else if (cmd.startsWith("Y+") || cmd.startsWith("Y-")) {
+    long steps = cmd.substring(1).toInt();
+    moveSteps(stepPosX, stepPosY + steps, minStepDelayUs);
   } else if (cmd == "STATUS") {
+    Serial.println("Current Position:");
+    Serial.print("X = "); Serial.println(stepPosX);
+    Serial.print("Y = "); Serial.println(stepPosY);
+    Serial.println("Saved START:");
+    Serial.print("X = "); Serial.println(savedBounds.startX);
+    Serial.print("Y = "); Serial.println(savedBounds.startY);
+    Serial.println("Saved END:");
+    Serial.print("X = "); Serial.println(savedBounds.endX);
+    Serial.print("Y = "); Serial.println(savedBounds.endY);
     Serial.print("POS X");
     Serial.print(curX, 2);
     Serial.print(" Y");
@@ -465,6 +526,13 @@ void setup() {
   pinMode(Y_LIMIT_PIN, INPUT_PULLUP);
   penServo.attach(SERVO_PIN);
   penServo.write(penUpAngle);
+  EEPROM.get(0, savedBounds);
+  if (savedBounds.magic != EEPROM_MAGIC) {
+    savedBounds.magic = EEPROM_MAGIC;
+    savedBounds.startX = 0; savedBounds.startY = 0;
+    savedBounds.endX = 0; savedBounds.endY = 0;
+    EEPROM.put(0, savedBounds);
+  }
   calibrateLoadBaseline();
   Serial.println("READY CNC_NANO_V1");
 }

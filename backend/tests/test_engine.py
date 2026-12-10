@@ -27,6 +27,7 @@ def test_health_and_profiles():
     pr = client.get("/api/machine-profiles")
     assert pr.status_code == 200
     ids = {p["id"] for p in pr.json()}
+    assert "arduino-nano-teaching" in ids
     assert "arduino-nano-pen" in ids
     assert "grbl-mill-3018" in ids
     assert "esp32-fluidnc" in ids

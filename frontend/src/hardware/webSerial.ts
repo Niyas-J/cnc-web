@@ -168,6 +168,46 @@ export class WebSerialClient {
     });
   }
 
+  async sendAndCollectLines(cmd: string, idleTimeoutMs = 450, maxWaitMs = 3000): Promise<string[]> {
+    if (!this.writer) throw new Error('Serial port is not connected.');
+    const lines: string[] = [];
+    const prevOnLine = this.onLine;
+    let idleTimer: any = null;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(maxTimer);
+        clearTimeout(idleTimer);
+        this.onLine = prevOnLine;
+        resolve(lines);
+      };
+
+      const maxTimer = setTimeout(finish, maxWaitMs);
+      idleTimer = setTimeout(finish, maxWaitMs);
+
+      this.onLine = (line: string) => {
+        prevOnLine?.(line);
+        lines.push(line);
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(finish, idleTimeoutMs);
+      };
+
+      const payload = this.encoder.encode(`${cmd.trim()}\n`);
+      this.writer!.write(payload).catch((err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(maxTimer);
+          clearTimeout(idleTimer);
+          this.onLine = prevOnLine;
+          reject(err);
+        }
+      });
+    });
+  }
+
   async sendCommand(cmd: string, waitAck = true, timeoutMs = 6000): Promise<string> {
     if (!this.writer) throw new Error('Serial port is not connected.');
     const payload = this.encoder.encode(`${cmd.trim()}\n`);

@@ -41,6 +41,74 @@ export function validateHardwareCombination(profile: MachineProfile): HardwareCh
   };
 }
 
+export interface TeachingStatus {
+  curX?: number;
+  curY?: number;
+  startX?: number;
+  startY?: number;
+  endX?: number;
+  endY?: number;
+}
+
+export function parseTeachingStatusLines(lines: string[]): TeachingStatus {
+  const out: TeachingStatus = {};
+  let section: 'cur' | 'start' | 'end' | null = null;
+  for (const raw of lines) {
+    const line = raw.trim();
+    const upper = line.toUpperCase();
+    if (upper.includes('CURRENT POSITION')) section = 'cur';
+    else if (upper.includes('SAVED START')) section = 'start';
+    else if (upper.includes('SAVED END')) section = 'end';
+    else {
+      const xm = upper.match(/^X\s*=\s*([+-]?\d+)/);
+      const ym = upper.match(/^Y\s*=\s*([+-]?\d+)/);
+      if (xm && section) {
+        const v = parseInt(xm[1], 10);
+        if (section === 'cur') out.curX = v;
+        if (section === 'start') out.startX = v;
+        if (section === 'end') out.endX = v;
+      }
+      if (ym && section) {
+        const v = parseInt(ym[1], 10);
+        if (section === 'cur') out.curY = v;
+        if (section === 'start') out.startY = v;
+        if (section === 'end') out.endY = v;
+      }
+    }
+  }
+  return out;
+}
+
+export function buildTeachingAxisCommands(dxSteps: number, dySteps: number, interpolateDiag = true): string[] {
+  const rx = Math.round(dxSteps);
+  const ry = Math.round(dySteps);
+  if (rx === 0 && ry === 0) return [];
+  if (!interpolateDiag || rx === 0 || ry === 0) {
+    const cmds: string[] = [];
+    if (rx !== 0) cmds.push(`X${rx >= 0 ? `+${rx}` : rx}`);
+    if (ry !== 0) cmds.push(`Y${ry >= 0 ? `+${ry}` : ry}`);
+    return cmds;
+  }
+
+  // Split diagonal motion into small alternating X/Y segments (~40 steps) for smooth angled PCB traces
+  const maxAbs = Math.max(Math.abs(rx), Math.abs(ry));
+  const chunks = Math.max(1, Math.min(24, Math.ceil(maxAbs / 40)));
+  const cmds: string[] = [];
+  let accX = 0;
+  let accY = 0;
+  for (let i = 1; i <= chunks; i++) {
+    const tx = Math.round((rx * i) / chunks);
+    const ty = Math.round((ry * i) / chunks);
+    const sx = tx - accX;
+    const sy = ty - accY;
+    accX = tx;
+    accY = ty;
+    if (sx !== 0) cmds.push(`X${sx >= 0 ? `+${sx}` : sx}`);
+    if (sy !== 0) cmds.push(`Y${sy >= 0 ? `+${sy}` : sy}`);
+  }
+  return cmds;
+}
+
 export function translateGcodeLineForController(
   rawLine: string,
   profile: MachineProfile,
@@ -49,12 +117,12 @@ export function translateGcodeLineForController(
   const clean = rawLine.split(';')[0].trim().toUpperCase();
   if (!clean) return [];
 
-  if (profile.controller !== 'arduino_nano_custom') {
-    // GRBL & ESP32 FluidNC accept standard G-code directly, translate M3 S<angle> if servo
+  if (profile.controller !== 'arduino_nano_custom' && profile.controller !== 'arduino_nano_teaching') {
+    // GRBL & ESP32 FluidNC accept standard G-code directly
     return [clean];
   }
 
-  // Translate G-code into Arduino Nano Custom Protocol
+  // Translate G-code into Arduino Nano Custom / Teaching Protocol
   if (clean.startsWith('G20') || clean.startsWith('G21') || clean.startsWith('G90') || clean.startsWith('G91')) {
     if (clean.startsWith('G90')) state.absMode = true;
     if (clean.startsWith('G91')) state.absMode = false;
@@ -64,17 +132,21 @@ export function translateGcodeLineForController(
     return [];
   }
   if (clean.startsWith('M30') || clean.startsWith('M5')) {
-    return ['PEN UP'];
+    return [profile.controller === 'arduino_nano_teaching' ? 'UP' : 'PEN UP'];
   }
   if (clean.startsWith('M3')) {
     const sm = clean.match(/S(\d+)/);
     if (sm) {
       const sVal = parseInt(sm[1], 10);
-      if (Math.abs(sVal - profile.servo_pen_up_angle) <= 10) return ['PEN UP'];
-      if (Math.abs(sVal - profile.servo_pen_down_angle) <= 10) return ['PEN DOWN'];
-      return [`PEN ANGLE ${sVal}`];
+      if (Math.abs(sVal - profile.servo_pen_up_angle) <= 10) {
+        return [profile.controller === 'arduino_nano_teaching' ? 'UP' : 'PEN UP'];
+      }
+      if (Math.abs(sVal - profile.servo_pen_down_angle) <= 10) {
+        return [profile.controller === 'arduino_nano_teaching' ? 'DOWN' : 'PEN DOWN'];
+      }
+      return profile.controller === 'arduino_nano_teaching' ? ['DOWN'] : [`PEN ANGLE ${sVal}`];
     }
-    return ['PEN DOWN'];
+    return [profile.controller === 'arduino_nano_teaching' ? 'DOWN' : 'PEN DOWN'];
   }
 
   const xm = clean.match(/X([+-]?[\d.]+)/);
@@ -101,6 +173,12 @@ export function buildJogCommand(
   feed: number,
   profile: MachineProfile
 ): string {
+  if (profile.controller === 'arduino_nano_teaching') {
+    if (dz > 0) return 'UP';
+    if (dz < 0) return 'DOWN';
+    // Teaching sketch step commands are handled via buildTeachingAxisCommands in MachineControlSection
+    return 'STATUS';
+  }
   if (profile.controller === 'arduino_nano_custom') {
     if (dz > 0) return 'PEN UP';
     if (dz < 0) return 'PEN DOWN';
@@ -114,10 +192,12 @@ export function buildJogCommand(
 }
 
 export function buildHomeCommand(profile: MachineProfile): string {
+  if (profile.controller === 'arduino_nano_teaching') return 'GSTART';
   return profile.controller === 'arduino_nano_custom' ? 'HOME' : '$H';
 }
 
 export function buildSetOriginCommand(profile: MachineProfile): string {
+  if (profile.controller === 'arduino_nano_teaching') return 'START';
   return profile.controller === 'arduino_nano_custom' ? 'ORIGIN' : 'G92 X0 Y0 Z0';
 }
 

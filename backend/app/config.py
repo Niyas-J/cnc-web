@@ -29,6 +29,30 @@ SUPPORTED_EXTENSIONS = {
 
 DEFAULT_MACHINE_PROFILES = [
     {
+        "id": "arduino-nano-teaching",
+        "name": "Arduino Nano Teaching Plotter (9600 Baud User Sketch)",
+        "controller": "arduino_nano_teaching",
+        "firmware_type": "teaching_eeprom_9600",
+        "baud_rate": 9600,
+        "work_area_x": 160.0,
+        "work_area_y": 155.0,
+        "work_area_z": 20.0,
+        "z_control_mode": "servo",
+        "servo_pen_up_angle": 90,
+        "servo_pen_down_angle": 20,
+        "max_feed_rate": 1200.0,
+        "max_travel_rate": 1800.0,
+        "supports_arcs": False,
+        "supports_spindle": False,
+        "motor_type": "28BYJ-48 Unipolar (5V)",
+        "driver_type": "ULN2003 (X:2-5, Y:6,7,8,10, Servo:9)",
+        "supports_milling": False,
+        "description": (
+            "Matches your Arduino Nano Teaching Sketch (9600 baud, X+100/Y-100/START/END/GSTART/GEND/UP/DOWN/STATUS "
+            "with EEPROM Start/End positions). Works immediately without re-flashing."
+        ),
+    },
+    {
         "id": "arduino-nano-pen",
         "name": "Arduino Nano PCB Plotter (Custom Firmware)",
         "controller": "arduino_nano_custom",
