@@ -70,7 +70,7 @@ export const StudioShell: React.FC<{ children: React.ReactNode }> = ({ children 
     if (telemetry.connectionMode === 'web_serial' && activeProfile) {
       try {
         const cmd = buildEstopCommand(activeProfile);
-        await sharedSerialClient.sendCommand(cmd, false);
+        await sharedSerialClient.sendEmergencyStop(cmd);
         addSerialLog('tx', cmd);
       } catch {
         // ignore

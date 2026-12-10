@@ -18,6 +18,8 @@ export class WebSerialClient {
   private reading = false;
   private lineBuffer = '';
   private pendingResolvers: Array<(line: string) => void> = [];
+  private commandQueue: Promise<any> = Promise.resolve();
+  private queueGeneration = 0;
 
   public onLine: ((line: string) => void) | null = null;
   public onDisconnect: ((reason: string) => void) | null = null;
@@ -258,27 +260,58 @@ export class WebSerialClient {
 
   async sendCommand(cmd: string, waitAck = true, timeoutMs = 6000): Promise<string> {
     if (!this.writer) throw new Error('Serial port is not connected.');
-    const payload = this.encoder.encode(`${cmd.trim()}\n`);
-    await this.writer.write(payload);
-    if (!waitAck) return 'SENT';
+    const myGen = this.queueGeneration;
 
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = this.pendingResolvers.indexOf(onResp);
-        if (idx >= 0) this.pendingResolvers.splice(idx, 1);
-        reject(new Error(`Controller timeout waiting for response to: ${cmd}`));
-      }, timeoutMs);
+    // Serialize all non-emergency commands through an async mutex so commands never overlap on the wire
+    const run = async (): Promise<string> => {
+      if (myGen !== this.queueGeneration) {
+        throw new Error('Command cancelled due to emergency stop or disconnect.');
+      }
+      if (!this.writer) throw new Error('Serial port is not connected.');
+      const payload = this.encoder.encode(`${cmd.trim()}\n`);
+      await this.writer.write(payload);
+      if (!waitAck) return 'SENT';
 
-      const onResp = (line: string) => {
-        clearTimeout(timer);
-        resolve(line);
-      };
-      this.pendingResolvers.push(onResp);
-    });
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const idx = this.pendingResolvers.indexOf(onResp);
+          if (idx >= 0) this.pendingResolvers.splice(idx, 1);
+          reject(new Error(`Controller timeout waiting for response to: ${cmd}`));
+        }, timeoutMs);
+
+        const onResp = (line: string) => {
+          clearTimeout(timer);
+          resolve(line);
+        };
+        this.pendingResolvers.push(onResp);
+      });
+    };
+
+    const next = this.commandQueue.then(run, run);
+    this.commandQueue = next.catch(() => {});
+    return next;
+  }
+
+  async sendEmergencyStop(stopCmd = 'STOP'): Promise<void> {
+    // Invalidate queued commands immediately and transmit STOP directly
+    this.queueGeneration++;
+    for (const r of this.pendingResolvers) {
+      try {
+        r('ERROR ABORTED_BY_ESTOP');
+      } catch {
+        // ignore
+      }
+    }
+    this.pendingResolvers = [];
+    if (this.writer) {
+      await this.writer.write(this.encoder.encode(`${stopCmd.trim()}\n`));
+    }
   }
 
   async disconnect(): Promise<void> {
     this.reading = false;
+    this.queueGeneration++;
+    this.commandQueue = Promise.resolve();
 
     for (const r of this.pendingResolvers) {
       try {

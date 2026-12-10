@@ -25,6 +25,7 @@ import {
   buildResetCommand,
   buildSetOriginCommand,
   buildTeachingAxisCommands,
+  parseControllerResponse,
   parseTeachingStatusLines,
   sharedSerialClient,
   translateGcodeLineForController,
@@ -86,7 +87,9 @@ export const MachineControlSection: React.FC = () => {
 
   // Motor torque & load-sense auto-return state
   const [stepsPerMm, setStepsPerMm] = useState('130');
-  const [minStepDelayUs, setMinStepDelayUs] = useState(1800);
+  const [stepsPerMmY, setStepsPerMmY] = useState('130');
+  const [accelMmSec2, setAccelMmSec2] = useState(40);
+  const [minStepDelayUs, setMinStepDelayUs] = useState(1400);
   const [autoReleaseIdle, setAutoReleaseIdle] = useState(true);
   const [loadSenseEnabled, setLoadSenseEnabled] = useState(false);
   const [limitSwitchEnabled, setLimitSwitchEnabled] = useState(false);
@@ -349,6 +352,25 @@ export const MachineControlSection: React.FC = () => {
           pingOk = true;
           resp = `START(${st.startX ?? 0},${st.startY ?? 0}) END(${st.endX ?? 0},${st.endY ?? 0})`;
         }
+      } else if (pingOk && (detectedProfileId === 'arduino-nano-pen' || profile?.controller === 'arduino_nano_custom')) {
+        try {
+          const stResp = await sharedSerialClient.sendCommand('STATUS', true, 2500);
+          addSerialLog('rx', stResp);
+          const parsed = parseControllerResponse(stResp);
+          if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+            updateTelemetry({
+              x: parsed.x,
+              y: parsed.y,
+              z: typeof parsed.z === 'number' ? parsed.z : telemetry.z,
+              status: parsed.state === 'ESTOP' ? 'ESTOP' : 'IDLE',
+            });
+          }
+          if (typeof parsed.limitSwitchesEnabled === 'boolean') {
+            setLimitSwitchEnabled(parsed.limitSwitchesEnabled);
+          }
+        } catch {
+          // ignore if older sketch
+        }
       }
 
       setFirmwareResponded(pingOk);
@@ -560,7 +582,17 @@ export const MachineControlSection: React.FC = () => {
       try {
         const resp = await sharedSerialClient.sendCommand(cmd, true, customTimeoutMs);
         addSerialLog('rx', resp);
-        if (resp.startsWith('WARN LOAD_RETURN')) {
+        const parsed = parseControllerResponse(resp);
+        if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+          updateTelemetry({
+            x: parsed.x,
+            y: parsed.y,
+            z: typeof parsed.z === 'number' ? parsed.z : telemetry.z,
+          });
+        }
+        if (parsed.isError) {
+          notify('error', 'Controller Returned Error', resp);
+        } else if (resp.startsWith('WARN LOAD_RETURN')) {
           updateTelemetry({
             x: 0,
             y: 0,
@@ -635,7 +667,9 @@ export const MachineControlSection: React.FC = () => {
     const ny = Math.max(0, telemetry.y + dy);
     const nz = Math.max(-10, Math.min(profile.work_area_z, telemetry.z + dz));
     const cmd = buildJogCommand(dx, dy, dz, jogSpeed, profile);
-    await sendRawCommand(cmd);
+    const distMm = Math.hypot(dx, dy);
+    const dynTimeout = Math.max(8000, Math.round((distMm / Math.max(1.0, jogSpeed / 60)) * 1000) + 5000);
+    await sendRawCommand(cmd, dynTimeout);
     updateTelemetry({
       x: Number(nx.toFixed(2)),
       y: Number(ny.toFixed(2)),
@@ -866,12 +900,18 @@ export const MachineControlSection: React.FC = () => {
         await syncTeachingStatusFromSerial().catch(() => {});
       }
       updateTelemetry({ x: 0, y: 0, z: toolpathConfig.safe_z, penDown: false, calibrated: true });
-      notify('success', 'Moved to Saved START (GSTART)');
+      notify('success', 'Moved to Saved START (GSTART)', 'Software/EEPROM origin only (no physical limit switches).');
       return;
     }
-    await sendRawCommand(buildHomeCommand(profile));
+    await sendRawCommand(buildHomeCommand(profile), 30000);
     updateTelemetry({ x: 0, y: 0, z: toolpathConfig.safe_z, penDown: false, calibrated: true });
-    notify('success', 'Machine Homed');
+    notify(
+      limitSwitchEnabled ? 'success' : 'info',
+      limitSwitchEnabled ? 'Homed to Physical Switches' : 'Returned to Software Origin (0,0)',
+      limitSwitchEnabled
+        ? 'Physical limit switches triggered at (0, 0).'
+        : 'No physical limit switches enabled; returned to software-calibrated origin.'
+    );
   };
 
   const handleManualMove = async () => {
@@ -1436,7 +1476,11 @@ export const MachineControlSection: React.FC = () => {
                   </button>
                   <button
                     onClick={handleHome}
-                    title="Home (0,0)"
+                    title={
+                      limitSwitchEnabled
+                        ? 'Home to physical limit switches (D11/D12)'
+                        : 'Return to calibrated software origin (0,0) — no physical limit switches wired'
+                    }
                     className="flex flex-col items-center justify-center rounded-xl border border-slate-300 bg-white py-2.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50"
                   >
                     <Home className="h-4 w-4" />
@@ -1554,20 +1598,32 @@ export const MachineControlSection: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">Steps / mm</label>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">X &amp; Y Steps / mm</label>
                   <div className="flex gap-1">
                     <input
                       type="number"
                       value={stepsPerMm}
                       onChange={(e) => setStepsPerMm(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                      title="X steps/mm"
+                      className="w-1/2 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                    />
+                    <input
+                      type="number"
+                      value={stepsPerMmY}
+                      onChange={(e) => setStepsPerMmY(e.target.value)}
+                      title="Y steps/mm"
+                      className="w-1/2 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
                     />
                     <button
                       type="button"
-                      onClick={() => void sendRawCommand(`SET_STEPS ${parseFloat(stepsPerMm) || 130}`)}
+                      onClick={() =>
+                        void sendRawCommand(
+                          `SET_STEPS X${parseFloat(stepsPerMm) || 130} Y${parseFloat(stepsPerMmY) || 130}`
+                        )
+                      }
                       className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold hover:bg-slate-100"
                     >
-                      Apply
+                      Set
                     </button>
                   </div>
                 </div>
@@ -1589,6 +1645,35 @@ export const MachineControlSection: React.FC = () => {
                     }}
                     className="w-full accent-emerald-600 mt-1"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    X/Y Acceleration ({accelMmSec2} mm/s²)
+                  </label>
+                  <input
+                    type="range"
+                    min={5}
+                    max={200}
+                    step={5}
+                    value={accelMmSec2}
+                    onChange={(e) => {
+                      const a = Number(e.target.value);
+                      setAccelMmSec2(a);
+                      void sendRawCommand(`SET_ACCEL A${a}`);
+                    }}
+                    className="w-full accent-emerald-600 mt-1"
+                  />
+                </div>
+
+                <div className="flex items-end">
+                  <button
+                    type="button"
+                    onClick={() => void sendRawCommand(`SET_SPEED F${jogSpeed}`)}
+                    className="w-full rounded-lg border border-slate-300 bg-white py-1.5 px-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    Sync Speed ({jogSpeed} mm/min)
+                  </button>
                 </div>
               </div>
 
@@ -1988,9 +2073,17 @@ export const MachineControlSection: React.FC = () => {
                 <span>Reset</span>
               </button>
               <button
-                onClick={() => {
+                onClick={async () => {
                   jobAbortRef.current = true;
-                  if (profile) sendRawCommand(buildEstopCommand(profile));
+                  if (profile) {
+                    const cmd = buildEstopCommand(profile);
+                    if (telemetry.connectionMode === 'web_serial') {
+                      await sharedSerialClient.sendEmergencyStop(cmd);
+                      addSerialLog('tx', cmd);
+                    } else {
+                      await sendRawCommand(cmd);
+                    }
+                  }
                   updateTelemetry({ status: 'ESTOP', currentOperation: 'EMERGENCY STOP', penDown: false });
                 }}
                 className="ml-auto inline-flex items-center gap-1 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700"

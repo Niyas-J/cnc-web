@@ -114,6 +114,24 @@ def test_gerber_zip_upload_analysis_and_cam():
     client.delete(f"/api/projects/{pid}")
 
 
+def test_nano_firmware_protocol_and_pins():
+    ino_path = Path(__file__).resolve().parent.parent.parent / "firmware" / "cnc_pcb_nano" / "cnc_pcb_nano.ino"
+    ino = ino_path.read_text(encoding="utf-8")
+    # Verify preserved hardware pins
+    assert "X_PINS[4] = {2, 3, 4, 5}" in ino
+    assert "Y_PINS[4] = {6, 7, 8, 10}" in ino
+    assert "SERVO_PIN = 9" in ino
+    # Verify required protocol commands & OK/ERROR responses
+    for required in [
+        '"JOG"', '"HOME"', '"STOP"', '"PENUP"', '"PENDOWN"', '"STATUS"',
+        '"SET_STEPS"', '"SET_SPEED"', '"SET_ACCEL"',
+        'OK JOGGED', 'OK PENUP', 'OK PENDOWN', 'OK ESTOP', 'OK STATUS',
+        'ERROR ', 'HOMED_SOFT_ORIGIN',
+    ]:
+        assert required in ino, f"Missing {required} in cnc_pcb_nano.ino"
+
+
+
 def test_svg_png_pdf_dxf_stl_parsers():
     proj = client.post("/api/projects", json={"name": "Multi-format Test"}).json()
     pid = proj["id"]
@@ -165,3 +183,21 @@ endsolid plate
     assert "stl" in r_stl.json()["analysis"]["source_formats"]
 
     client.delete(f"/api/projects/{pid}")
+
+
+def test_nano_firmware_protocol_and_pins():
+    ino_path = Path(__file__).resolve().parent.parent.parent / "firmware" / "cnc_pcb_nano" / "cnc_pcb_nano.ino"
+    ino = ino_path.read_text(encoding="utf-8")
+    # Verify preserved hardware pins
+    assert "X_PINS[4] = {2, 3, 4, 5}" in ino
+    assert "Y_PINS[4] = {6, 7, 8, 10}" in ino
+    assert "SERVO_PIN = 9" in ino
+    # Verify required protocol commands & OK/ERROR responses
+    for required in [
+        '"JOG"', '"HOME"', '"STOP"', '"PENUP"', '"PENDOWN"', '"STATUS"',
+        '"SET_STEPS"', '"SET_SPEED"', '"SET_ACCEL"',
+        'OK JOGGED', 'OK PENUP', 'OK PENDOWN', 'OK ESTOP', 'OK STATUS',
+        'ERROR ', 'HOMED_SOFT_ORIGIN',
+    ]:
+        assert required in ino, f"Missing {required} in cnc_pcb_nano.ino"
+

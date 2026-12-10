@@ -41,6 +41,44 @@ export function validateHardwareCombination(profile: MachineProfile): HardwareCh
   };
 }
 
+export interface ParsedControllerResponse {
+  ok: boolean;
+  isError: boolean;
+  x?: number;
+  y?: number;
+  sx?: number;
+  sy?: number;
+  z?: number;
+  state?: string;
+  limitSwitchesEnabled?: boolean;
+  raw: string;
+}
+
+export function parseControllerResponse(line: string): ParsedControllerResponse {
+  const trimmed = line.trim();
+  const upper = trimmed.toUpperCase();
+  const isError = upper.startsWith('ERROR') || upper.startsWith('ERR ');
+  const ok = upper.startsWith('OK');
+
+  const out: ParsedControllerResponse = { ok, isError, raw: trimmed };
+  const xm = upper.match(/\bX([+-]?[\d.]+)/);
+  const ym = upper.match(/\bY([+-]?[\d.]+)/);
+  const sxm = upper.match(/\bSX([+-]?\d+)/);
+  const sym = upper.match(/\bSY([+-]?\d+)/);
+  const zm = upper.match(/\bZ([+-]?[\d.]+)/);
+  const sm = upper.match(/\bSTATE\s+([A-Z_]+)/);
+  const swm = upper.match(/\bSW\s+([01])/);
+
+  if (xm) out.x = parseFloat(xm[1]);
+  if (ym) out.y = parseFloat(ym[1]);
+  if (sxm) out.sx = parseInt(sxm[1], 10);
+  if (sym) out.sy = parseInt(sym[1], 10);
+  if (zm) out.z = parseFloat(zm[1]);
+  if (sm) out.state = sm[1];
+  if (swm) out.limitSwitchesEnabled = swm[1] === '1';
+  return out;
+}
+
 export interface TeachingStatus {
   curX?: number;
   curY?: number;
@@ -180,8 +218,8 @@ export function buildJogCommand(
     return 'STATUS';
   }
   if (profile.controller === 'arduino_nano_custom') {
-    if (dz > 0) return 'PEN UP';
-    if (dz < 0) return 'PEN DOWN';
+    if (dz > 0) return 'PENUP';
+    if (dz < 0) return 'PENDOWN';
     return `JOG DX${dx.toFixed(2)} DY${dy.toFixed(2)} F${feed.toFixed(0)}`;
   }
   // GRBL / FluidNC
@@ -202,11 +240,15 @@ export function buildSetOriginCommand(profile: MachineProfile): string {
 }
 
 export function buildEstopCommand(profile: MachineProfile): string {
-  return profile.controller === 'arduino_nano_custom' ? 'STOP' : '!';
+  return profile.controller === 'arduino_nano_custom' || profile.controller === 'arduino_nano_teaching'
+    ? 'STOP'
+    : '!';
 }
 
 export function buildResetCommand(profile: MachineProfile): string {
-  return profile.controller === 'arduino_nano_custom' ? 'RESET' : '\x18';
+  return profile.controller === 'arduino_nano_custom' || profile.controller === 'arduino_nano_teaching'
+    ? 'RESET'
+    : '\x18';
 }
 
 export const sharedSerialClient = new WebSerialClient();
