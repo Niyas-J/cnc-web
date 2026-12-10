@@ -373,7 +373,7 @@ export const GcodeViewerSection: React.FC = () => {
             onClick={() => setActiveSection('machine_control')}
             className="rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
           >
-            Send to Machine →
+            Draw on CNC Machine →
           </button>
         </div>
       </div>

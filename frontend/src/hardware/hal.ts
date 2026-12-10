@@ -170,21 +170,26 @@ export function translateGcodeLineForController(
     return [];
   }
   if (clean.startsWith('M30') || clean.startsWith('M5')) {
-    return [profile.controller === 'arduino_nano_teaching' ? 'UP' : 'PEN UP'];
+    return [profile.controller === 'arduino_nano_teaching' ? 'UP' : 'PENUP'];
   }
   if (clean.startsWith('M3')) {
     const sm = clean.match(/S(\d+)/);
     if (sm) {
       const sVal = parseInt(sm[1], 10);
-      if (Math.abs(sVal - profile.servo_pen_up_angle) <= 10) {
-        return [profile.controller === 'arduino_nano_teaching' ? 'UP' : 'PEN UP'];
+      const isCloserToUp =
+        Math.abs(sVal - profile.servo_pen_up_angle) <= Math.abs(sVal - profile.servo_pen_down_angle);
+      if (isCloserToUp) {
+        return [profile.controller === 'arduino_nano_teaching' ? 'UP' : 'PENUP'];
       }
-      if (Math.abs(sVal - profile.servo_pen_down_angle) <= 10) {
-        return [profile.controller === 'arduino_nano_teaching' ? 'DOWN' : 'PEN DOWN'];
+      if (profile.controller === 'arduino_nano_teaching') {
+        return ['DOWN'];
       }
-      return profile.controller === 'arduino_nano_teaching' ? ['DOWN'] : [`PEN ANGLE ${sVal}`];
+      if (Math.abs(sVal - profile.servo_pen_down_angle) <= 2) {
+        return ['PENDOWN'];
+      }
+      return [`PEN ANGLE ${sVal}`];
     }
-    return [profile.controller === 'arduino_nano_teaching' ? 'DOWN' : 'PEN DOWN'];
+    return [profile.controller === 'arduino_nano_teaching' ? 'DOWN' : 'PENDOWN'];
   }
 
   const xm = clean.match(/X([+-]?[\d.]+)/);

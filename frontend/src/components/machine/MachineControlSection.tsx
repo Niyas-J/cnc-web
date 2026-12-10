@@ -50,6 +50,9 @@ export const MachineControlSection: React.FC = () => {
     machineProfiles,
     toolpathConfig,
     setToolpathConfig,
+    setToolpathResult,
+    setGcodeResult,
+    setCurrentProjectData,
     gcodeText,
     gcodeValidation,
     setGcodeValidation,
@@ -197,6 +200,57 @@ export const MachineControlSection: React.FC = () => {
       ctx.fillText(`PCB ${pw.toFixed(1)}×${ph.toFixed(1)}mm`, toX(px0) + 4, toY(py0 + ph) + 12);
     }
 
+    // Draw actual decoded G-code diagram paths on the machine bed
+    if (gcodeText.trim()) {
+      let gx = 0;
+      let gy = 0;
+      let pen = false;
+      let abs = true;
+      let uScale = 1.0;
+      const upA = profile.servo_pen_up_angle;
+      const dnA = profile.servo_pen_down_angle;
+      const lines = gcodeText.split(/\r?\n/);
+      let activeIdx = 0;
+
+      for (const raw of lines) {
+        const clean = raw.split(';')[0].trim().toUpperCase();
+        if (!clean) continue;
+        activeIdx++;
+        if (clean.includes('G20')) uScale = 25.4;
+        if (clean.includes('G21')) uScale = 1.0;
+        if (clean.includes('G90')) abs = true;
+        if (clean.includes('G91')) abs = false;
+        if (clean.startsWith('M5')) pen = false;
+        else if (clean.startsWith('M3')) {
+          const sm = clean.match(/S(\d+)/);
+          if (sm) {
+            const sv = parseInt(sm[1], 10);
+            pen = Math.abs(sv - dnA) < Math.abs(sv - upA);
+          } else {
+            pen = true;
+          }
+        }
+        const xm = clean.match(/X([+-]?[\d.]+)/);
+        const ym = clean.match(/Y([+-]?[\d.]+)/);
+        if (xm || ym) {
+          const nx = xm ? (abs ? parseFloat(xm[1]) * uScale : gx + parseFloat(xm[1]) * uScale) : gx;
+          const ny = ym ? (abs ? parseFloat(ym[1]) * uScale : gy + parseFloat(ym[1]) * uScale) : gy;
+          const isCut = (clean.startsWith('G1') || clean.startsWith('G01')) && pen;
+          if (isCut) {
+            const done = telemetry.status === 'RUNNING' && activeIdx <= telemetry.currentLine;
+            ctx.strokeStyle = done ? '#059669' : '#94A3B8';
+            ctx.lineWidth = done ? 2.0 : 1.2;
+            ctx.beginPath();
+            ctx.moveTo(toX(gx), toY(gy));
+            ctx.lineTo(toX(nx), toY(ny));
+            ctx.stroke();
+          }
+          gx = nx;
+          gy = ny;
+        }
+      }
+    }
+
     // Gantry crosshair + Toolhead
     const hx = toX(telemetry.x);
     const hy = toY(telemetry.y);
@@ -216,7 +270,18 @@ export const MachineControlSection: React.FC = () => {
     ctx.strokeStyle = '#FFFFFF';
     ctx.lineWidth = 2;
     ctx.stroke();
-  }, [profile, telemetry.x, telemetry.y, telemetry.penDown, currentProject, toolpathConfig.origin_x, toolpathConfig.origin_y]);
+  }, [
+    profile,
+    telemetry.x,
+    telemetry.y,
+    telemetry.penDown,
+    telemetry.status,
+    telemetry.currentLine,
+    currentProject,
+    toolpathConfig.origin_x,
+    toolpathConfig.origin_y,
+    gcodeText,
+  ]);
 
   const syncTeachingStatusFromSerial = async () => {
     addSerialLog('tx', 'STATUS');
@@ -930,22 +995,73 @@ export const MachineControlSection: React.FC = () => {
     updateTelemetry({ x: tx, y: ty });
   };
 
+  const handlePrepareGcodeForBed = async (fitToBed = false): Promise<string | null> => {
+    if (!profile || !currentProject || currentProject.pcb_width <= 0) {
+      notify('error', 'No PCB Loaded', 'Upload a PCB diagram or load a sample first.');
+      return null;
+    }
+    let targetW: number | null = toolpathConfig.target_width ?? null;
+    let targetH: number | null = toolpathConfig.target_height ?? null;
+    let originX = toolpathConfig.origin_x;
+    let originY = toolpathConfig.origin_y;
+
+    if (fitToBed) {
+      const margin = 4;
+      const availW = Math.max(10, profile.work_area_x - margin * 2);
+      const availH = Math.max(10, profile.work_area_y - margin * 2);
+      const ratio = Math.min(availW / currentProject.pcb_width, availH / currentProject.pcb_height, 1.0);
+      targetW = Number((currentProject.pcb_width * ratio).toFixed(2));
+      targetH = Number((currentProject.pcb_height * ratio).toFixed(2));
+      originX = margin;
+      originY = margin;
+    }
+
+    const nextCfg = {
+      ...toolpathConfig,
+      machine_profile_id: profile.id,
+      origin_x: originX,
+      origin_y: originY,
+      target_width: targetW,
+      target_height: targetH,
+      servo_up_angle: profile.servo_pen_up_angle,
+      servo_down_angle: profile.servo_pen_down_angle,
+    };
+    setToolpathConfig(nextCfg);
+    const tp = await api.generateToolpath(currentProject.id, nextCfg);
+    setToolpathResult(tp);
+    const gc = await api.generateGcode(tp, nextCfg, 'mm', 'absolute');
+    setGcodeResult(gc);
+    const updated = await api.updateProject(currentProject.id, { last_gcode: gc.gcode });
+    setCurrentProjectData(updated);
+    const val = await api.validateGcode(gc.gcode, profile.id);
+    setGcodeValidation(val);
+    notify('success', 'Decoded Diagram Prepared for Machine', `${gc.line_count} G-code lines ready.`);
+    return gc.gcode;
+  };
+
   const handleStartJob = async () => {
     if (!profile) return;
     if (!telemetry.connected) {
       notify('error', 'Connect Machine First');
       return;
     }
-    if (!gcodeText.trim()) {
-      notify('error', 'No G-code Loaded', 'Generate G-code before starting a job.');
-      return;
+
+    let activeGcode = gcodeText;
+    if (!activeGcode.trim()) {
+      const generated = await handlePrepareGcodeForBed(true);
+      if (!generated) return;
+      activeGcode = generated;
     }
 
     // Always validate G-code before running
-    const val = await api.validateGcode(gcodeText, profile.id);
+    const val = await api.validateGcode(activeGcode, profile.id);
     setGcodeValidation(val);
     if (!val.valid) {
-      notify('error', 'G-Code Validation Failed', 'Never execute unvalidated or out-of-bounds G-code.');
+      notify(
+        'error',
+        'G-Code Exceeds Bed Limits',
+        val.errors[0]?.message || 'Click "Auto-Fit Diagram to Machine Bed" then try again.'
+      );
       return;
     }
 
@@ -959,11 +1075,15 @@ export const MachineControlSection: React.FC = () => {
       return;
     }
 
-    const rawLines = gcodeText.split(/\r?\n/).filter((l) => l.split(';')[0].trim().length > 0);
+    if (profile.controller === 'arduino_nano_teaching' && telemetry.connectionMode === 'web_serial') {
+      await syncTeachingStatusFromSerial().catch(() => {});
+    }
+
+    const rawLines = activeGcode.split(/\r?\n/).filter((l) => l.split(';')[0].trim().length > 0);
     jobAbortRef.current = false;
     jobPauseRef.current = false;
     const startedAt = Date.now();
-    const state = { curX: telemetry.x, curY: telemetry.y, curFeed: 600, absMode: true };
+    const state = { curX: telemetry.x, curY: telemetry.y, curFeed: jogSpeed || 400, absMode: true };
 
     updateTelemetry({
       status: 'RUNNING',
@@ -1019,7 +1139,8 @@ export const MachineControlSection: React.FC = () => {
           const targetStepY = Math.round(sy0 + (my / spanMmY) * (sy1 - sy0));
           expandedCmds.push({ cmd: `STEPMOVE X${targetStepX} Y${targetStepY} D${minStepDelayUs}`, timeoutMs: 25000 });
         } else {
-          expandedCmds.push({ cmd: rawCmd, timeoutMs: 12000 });
+          const distEst = Math.hypot(state.curX - telemetry.x, state.curY - telemetry.y);
+          expandedCmds.push({ cmd: rawCmd, timeoutMs: Math.max(15000, Math.round(distEst * 350) + 10000) });
         }
       }
 
@@ -1048,10 +1169,17 @@ export const MachineControlSection: React.FC = () => {
               );
               return;
             }
-            if (ack.startsWith('ERR')) {
+            const ackUpper = ack.trim().toUpperCase();
+            if (ackUpper.startsWith('ERR') || ackUpper.includes('UNKNOWN COMMAND')) {
               jobAbortRef.current = true;
               updateTelemetry({ status: 'ALARM', currentOperation: `Controller Error: ${ack}` });
-              notify('error', 'Controller Reported Error', ack);
+              notify(
+                'error',
+                'Controller Rejected Command',
+                ackUpper.includes('UNKNOWN COMMAND')
+                  ? 'Controller replied "Unknown command!" — switch profile or check baud/firmware.'
+                  : ack
+              );
               return;
             }
           } catch (err: any) {
@@ -2014,10 +2142,34 @@ export const MachineControlSection: React.FC = () => {
 
           {/* Pre-Flight Safety Confirmation & Execution Controls */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
-            <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-              <ShieldCheck className="h-4 w-4 text-emerald-600" />
-              <span>Pre-Job Safety Checklist & Execution</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                <span>Pre-Job Safety Checklist &amp; Live Execution</span>
+              </div>
+              {currentProject && currentProject.pcb_width > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handlePrepareGcodeForBed(true)}
+                  className="rounded-lg border border-emerald-600 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100"
+                >
+                  Auto-Fit Diagram to Machine Bed
+                </button>
+              )}
             </div>
+
+            {gcodeValidation && !gcodeValidation.valid && (
+              <div className="rounded-xl border border-red-200 bg-red-50 p-2.5 text-xs text-red-800 flex flex-wrap items-center justify-between gap-2">
+                <span>{gcodeValidation.errors[0]?.message || 'G-code exceeds machine bed bounds.'}</span>
+                <button
+                  type="button"
+                  onClick={() => void handlePrepareGcodeForBed(true)}
+                  className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700"
+                >
+                  Fix &amp; Fit Now
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
               {[
