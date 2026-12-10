@@ -28,7 +28,7 @@ export interface SerialLogLine {
 
 const DEFAULT_TOOLPATH_CONFIG: ToolpathConfig = {
   mode: 'pcb_drawing',
-  machine_profile_id: 'arduino-nano-pen',
+  machine_profile_id: 'arduino-nano-teaching',
   included_layers: [],
   tool_diameter: 0.4,
   tool_type: 'pen_marker',

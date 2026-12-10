@@ -273,29 +273,81 @@ export const MachineControlSection: React.FC = () => {
       };
 
       // Arduino Nano resets on serial open (DTR pulse); collect boot banner lines
-      const bootLines = await sharedSerialClient.sendAndCollectLines('', 500, 2200).catch(() => [] as string[]);
-      const bootJoined = bootLines.join(' ').toUpperCase();
+      let bootLines = await sharedSerialClient.sendAndCollectLines('', 500, 2200).catch(() => [] as string[]);
+      let bootJoined = bootLines.join(' ').toUpperCase();
       let resp = bootLines[0] || '';
       let pingOk =
         bootJoined.includes('READY') ||
         bootJoined.includes('GRBL') ||
         bootJoined.includes('CNC TEACHING SYSTEM');
+      let detectedProfileId: string | null = null;
 
-      if (profile?.controller === 'arduino_nano_teaching' || bootJoined.includes('CNC TEACHING')) {
+      if (bootJoined.includes('CNC TEACHING')) {
+        detectedProfileId = 'arduino-nano-teaching';
+      } else if (bootJoined.includes('READY CNC_NANO')) {
+        detectedProfileId = 'arduino-nano-pen';
+      }
+
+      // Probe current baud rate with STATUS (works on Teaching sketch) or PING (Custom Nano)
+      if (!detectedProfileId) {
+        const stLines = await sharedSerialClient.sendAndCollectLines('STATUS', 400, 2000).catch(() => [] as string[]);
+        const stJoined = stLines.join(' ').toUpperCase();
+        if (stJoined.includes('SAVED START') || stJoined.includes('CURRENT POSITION')) {
+          detectedProfileId = 'arduino-nano-teaching';
+          pingOk = true;
+        } else if (stJoined.includes('POS X') || stJoined.includes('OK PONG')) {
+          detectedProfileId = 'arduino-nano-pen';
+          pingOk = true;
+        }
+      }
+
+      // If no readable reply at current baud (e.g. opened 115200 on a 9600 Teaching Nano), auto-switch baud!
+      if (!pingOk) {
+        const altBaud = baudRate === 9600 ? 115200 : 9600;
+        addSerialLog('sys', `No readable response at ${baudRate} baud — auto-trying ${altBaud} baud...`);
+        await sharedSerialClient.reopenAtBaud(altBaud);
+        setBaudRate(altBaud);
+        bootLines = await sharedSerialClient.sendAndCollectLines('', 500, 2200).catch(() => [] as string[]);
+        bootJoined = bootLines.join(' ').toUpperCase();
+        if (bootJoined.includes('CNC TEACHING')) {
+          detectedProfileId = 'arduino-nano-teaching';
+          pingOk = true;
+        } else if (bootJoined.includes('READY CNC_NANO')) {
+          detectedProfileId = 'arduino-nano-pen';
+          pingOk = true;
+        } else {
+          const stLines = await sharedSerialClient.sendAndCollectLines('STATUS', 400, 2000).catch(() => [] as string[]);
+          const stJoined = stLines.join(' ').toUpperCase();
+          if (stJoined.includes('SAVED START') || stJoined.includes('CURRENT POSITION')) {
+            detectedProfileId = 'arduino-nano-teaching';
+            pingOk = true;
+          } else {
+            const pingCmd = 'PING';
+            addSerialLog('tx', pingCmd);
+            try {
+              resp = await sharedSerialClient.sendCommand(pingCmd, true, 2000);
+              addSerialLog('rx', resp);
+              if (resp && !resp.startsWith('ERR')) {
+                detectedProfileId = 'arduino-nano-pen';
+                pingOk = true;
+              }
+            } catch {
+              pingOk = false;
+            }
+          }
+        }
+      }
+
+      if (detectedProfileId && detectedProfileId !== toolpathConfig.machine_profile_id) {
+        setToolpathConfig({ machine_profile_id: detectedProfileId });
+        addSerialLog('sys', `Auto-selected controller profile: ${detectedProfileId}`);
+      }
+
+      if (detectedProfileId === 'arduino-nano-teaching' || profile?.controller === 'arduino_nano_teaching') {
         const st = await syncTeachingStatusFromSerial();
         if (typeof st.curX === 'number' || typeof st.startX === 'number') {
           pingOk = true;
           resp = `START(${st.startX ?? 0},${st.startY ?? 0}) END(${st.endX ?? 0},${st.endY ?? 0})`;
-        }
-      } else if (!pingOk) {
-        const pingCmd = profile?.controller === 'arduino_nano_custom' ? 'PING' : '?';
-        addSerialLog('tx', pingCmd);
-        try {
-          resp = await sharedSerialClient.sendCommand(pingCmd, true, 2500);
-          addSerialLog('rx', resp);
-          pingOk = Boolean(resp && !resp.startsWith('ERR'));
-        } catch {
-          pingOk = false;
         }
       }
 

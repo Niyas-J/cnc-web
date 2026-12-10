@@ -124,6 +124,54 @@ export class WebSerialClient {
     return info;
   }
 
+  async reopenAtBaud(baudRate: number): Promise<void> {
+    if (!this.port) throw new Error('No serial port selected.');
+    const existingPort = this.port;
+    this.reading = false;
+    if (this.reader) {
+      try {
+        await this.reader.cancel();
+      } catch {
+        // ignore
+      }
+      try {
+        this.reader.releaseLock();
+      } catch {
+        // ignore
+      }
+      this.reader = null;
+    }
+    if (this.writer) {
+      try {
+        this.writer.releaseLock();
+      } catch {
+        // ignore
+      }
+      this.writer = null;
+    }
+    try {
+      await existingPort.close();
+    } catch {
+      // ignore
+    }
+    await existingPort.open({ baudRate });
+    try {
+      if (existingPort.setSignals) {
+        await existingPort.setSignals({ dataTerminalReady: true, requestToSend: true });
+      }
+    } catch {
+      // ignore
+    }
+    this.port = existingPort;
+    this.lineBuffer = '';
+    this.pendingResolvers = [];
+    this.decoder = new TextDecoder();
+    this.writer = this.port.writable.getWriter();
+    this.reader = this.port.readable.getReader();
+    this.reading = true;
+    this.readLoop();
+  }
+
   private async readLoop(): Promise<void> {
     if (!this.reader) return;
     try {
