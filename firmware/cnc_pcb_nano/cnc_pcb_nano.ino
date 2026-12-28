@@ -17,12 +17,13 @@
  *   STATUS                            -> OK STATUS X0.00 Y0.00 SX0 SY0 Z90 STATE IDLE SW 0
  *   JOG DX<mm> DY<mm> [F<mm/min>]     -> OK JOGGED X.. Y.. SX.. SY..
  *   MOVE X<mm> Y<mm> [F<mm/min>]      -> OK MOVED X.. Y.. SX.. SY..
- *   PENUP | PEN UP | UP               -> OK PENUP Z90
- *   PENDOWN | PEN DOWN | DOWN         -> OK PENDOWN Z20
+ *   PENUP | PEN UP | UP               -> OK PENUP Z50 (D9 -> 50 deg)
+ *   PENDOWN | PEN DOWN | DOWN         -> OK PENDOWN Z30 (D9 -> 30 deg)
  *   PEN ANGLE <0..180>                -> OK PEN_ANGLE <deg>
  *   ORIGIN                            -> OK ORIGIN_SET X0.00 Y0.00
  *   HOME                              -> OK HOMED_SWITCHES ... (if switches enabled)
  *                                        or OK HOMED_SOFT_ORIGIN ... (software reference only)
+ *   PAUSE / RESUME                    -> OK PAUSED / OK RESUMED
  *   STOP                              -> OK ESTOP
  *   RESET                             -> OK RESET
  *   SET_STEPS X<sx> Y<sy>             -> OK STEPS_SET X.. Y..
@@ -60,9 +61,9 @@ float accelMmSec2 = 40.0;          // Adjustable X/Y acceleration (mm/s^2)
 unsigned long minStepDelayUs = 1400; // Safe torque floor for 28BYJ-48 + ULN2003
 unsigned long maxRampDelayUs = 3200; // Starting ramp delay
 
-int penUpAngle = 90;
-int penDownAngle = 20;
-int currentServoAngle = 90;
+int penUpAngle = 50;
+int penDownAngle = 30;
+int currentServoAngle = 50;
 
 long stepPosX = 0;
 long stepPosY = 0;
@@ -200,6 +201,52 @@ bool executeStepMove(long targetStepsX, long targetStepsY, float feedMmMin) {
         releaseMotors();
         Serial.println("OK ESTOP");
         return false;
+      } else if (peek == "PAUSE") {
+        bool wasDown = (currentServoAngle == penDownAngle);
+        penServo.write(penUpAngle);
+        currentServoAngle = penUpAngle;
+        releaseMotors();
+        Serial.println("OK PAUSED");
+        while (true) {
+          if (Serial.available()) {
+            String pcmd = Serial.readStringUntil('\n');
+            pcmd.trim();
+            pcmd.toUpperCase();
+            if (pcmd == "RESUME") {
+              if (wasDown) {
+                penServo.write(penDownAngle);
+                currentServoAngle = penDownAngle;
+                delay(120);
+              }
+              Serial.println("OK RESUMED");
+              break;
+            } else if (pcmd == "STOP") {
+              eStopActive = true;
+              penServo.write(penUpAngle);
+              currentServoAngle = penUpAngle;
+              releaseMotors();
+              Serial.println("OK ESTOP");
+              return false;
+            } else if (pcmd == "STATUS") {
+              Serial.print("OK STATUS X"); Serial.print(curXMm(), 2);
+              Serial.print(" Y"); Serial.print(curYMm(), 2);
+              Serial.print(" SX"); Serial.print(stepPosX);
+              Serial.print(" SY"); Serial.print(stepPosY);
+              Serial.print(" Z"); Serial.print(currentServoAngle);
+              Serial.print(" STATE PAUSED");
+              Serial.print(" SW "); Serial.println(limitSwitchEnabled ? 1 : 0);
+            }
+          }
+          delay(10);
+        }
+      } else if (peek == "STATUS") {
+        Serial.print("OK STATUS X"); Serial.print(curXMm(), 2);
+        Serial.print(" Y"); Serial.print(curYMm(), 2);
+        Serial.print(" SX"); Serial.print(stepPosX);
+        Serial.print(" SY"); Serial.print(stepPosY);
+        Serial.print(" Z"); Serial.print(currentServoAngle);
+        Serial.print(" STATE RUNNING");
+        Serial.print(" SW "); Serial.println(limitSwitchEnabled ? 1 : 0);
       }
     }
 
@@ -289,6 +336,19 @@ void handleCommand(String rawCmd) {
 
   if (cmd == "PING") {
     Serial.println("OK PONG CNC_NANO_V2");
+  }
+  else if (cmd == "PAUSE") {
+    penServo.write(penUpAngle);
+    currentServoAngle = penUpAngle;
+    releaseMotors();
+    Serial.println("OK PAUSED");
+  }
+  else if (cmd == "RESUME") {
+    if (eStopActive) {
+      Serial.println("ERROR ESTOP_ACTIVE");
+      return;
+    }
+    Serial.println("OK RESUMED");
   }
   else if (cmd == "STOP") {
     eStopActive = true;
