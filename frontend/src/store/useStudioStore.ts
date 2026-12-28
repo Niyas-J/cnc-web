@@ -28,7 +28,7 @@ export interface SerialLogLine {
 
 const DEFAULT_TOOLPATH_CONFIG: ToolpathConfig = {
   mode: 'pcb_drawing',
-  machine_profile_id: 'arduino-nano-teaching',
+  machine_profile_id: 'arduino-nano-pen',
   included_layers: [],
   tool_diameter: 0.4,
   tool_type: 'pen_marker',
@@ -46,7 +46,7 @@ const DEFAULT_TOOLPATH_CONFIG: ToolpathConfig = {
   fill_pads: true,
   outline_tabs: false,
   z_control_mode: 'servo',
-  servo_up_angle: 90,
+  servo_up_angle: 50,
   servo_down_angle: 30,
 };
 
@@ -205,7 +205,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     y: 0,
     z: 5,
     penDown: false,
-    servoAngle: 90,
+    servoAngle: 50,
     currentOperation: 'Standby',
     progressPercent: 0,
     currentLine: 0,

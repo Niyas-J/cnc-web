@@ -242,7 +242,7 @@ export const JoystickControl: React.FC<JoystickControlProps> = ({
           <span className="font-mono font-bold text-emerald-700">Now: {servoAngle}°</span>
         </div>
         <p className="text-[11px] text-slate-500">
-          If your motor rests at e.g. <strong>90°</strong> but your board/string touches at <strong>40°</strong>, slide below to find both points and save them.
+          If your servo rests at <strong>50°</strong> (Pen UP) and touches the board at <strong>30°</strong> (Pen DOWN), adjust below to test and save both points.
         </p>
 
         <div className="flex items-center gap-2">

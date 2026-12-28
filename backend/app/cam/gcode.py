@@ -13,7 +13,7 @@ def generate_gcode(req: GCodeRequest, machine_profile: Dict[str, Any]) -> GCodeR
     cfg = req.config
     controller = str(machine_profile.get("controller", "arduino_nano_custom"))
     z_mode = cfg.z_control_mode or str(machine_profile.get("z_control_mode", "servo"))
-    servo_up = cfg.servo_up_angle or int(machine_profile.get("servo_pen_up_angle", 90))
+    servo_up = cfg.servo_up_angle or int(machine_profile.get("servo_pen_up_angle", 50))
     servo_down = cfg.servo_down_angle or int(machine_profile.get("servo_pen_down_angle", 30))
 
     warnings = list(tp.warnings)

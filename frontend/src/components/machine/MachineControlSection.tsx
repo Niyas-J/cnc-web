@@ -68,7 +68,7 @@ export const MachineControlSection: React.FC = () => {
   const [jogSpeed, setJogSpeed] = useState(400);
   const [manualX, setManualX] = useState('0');
   const [manualY, setManualY] = useState('0');
-  const [servoAngle, setServoAngle] = useState(90);
+  const [servoAngle, setServoAngle] = useState(50);
   const [endPointX, setEndPointX] = useState('150');
   const [endPointY, setEndPointY] = useState('150');
   const [tracingBoundary, setTracingBoundary] = useState(false);
@@ -1241,7 +1241,7 @@ export const MachineControlSection: React.FC = () => {
         <div>
           <span className="font-bold">Manual Setup First: </span>
           <span>
-            1. <strong>Connect USB Serial</strong> (or Virtual Sim) → 2. Use the <strong>Joystick</strong> to move to where your object/string starts &amp; click <strong>Set 0,0</strong> → 3. Jog to the end &amp; click <strong>Use Current Pos</strong> → 4. Slide servo (e.g. 90° → 40°) &amp; save UP/DOWN → 5. Start Job!
+            1. <strong>Connect USB Serial</strong> (or Virtual Sim) → 2. Use the <strong>Joystick</strong> to move to where your object/string starts &amp; click <strong>Set 0,0</strong> → 3. Jog to the end &amp; click <strong>Use Current Pos</strong> → 4. Slide servo (e.g. 50° → 30°) &amp; save UP/DOWN → 5. Start Job!
           </span>
         </div>
         <div className="flex items-center gap-1.5 font-semibold">
@@ -1549,7 +1549,7 @@ export const MachineControlSection: React.FC = () => {
               onStepSizeChange={setJogStep}
               onJog={handleJog}
               servoAngle={servoAngle}
-              penUpAngle={profile?.servo_pen_up_angle ?? 90}
+              penUpAngle={profile?.servo_pen_up_angle ?? 50}
               penDownAngle={profile?.servo_pen_down_angle ?? 30}
               onServoAngleChange={(ang) => {
                 setServoAngle(ang);

@@ -193,7 +193,7 @@ class ToolpathConfig(BaseModel):
     fill_pads: bool = True
     outline_tabs: bool = False
     z_control_mode: Optional[Literal["servo", "linear_z", "spindle_pwm"]] = None
-    servo_up_angle: int = 90
+    servo_up_angle: int = 50
     servo_down_angle: int = 30
 
 
